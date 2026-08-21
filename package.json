@@ -1,0 +1,48 @@
+{
+  "name": "@spmos/local-proxy",
+  "version": "0.1.0",
+  "description": "Loopback-only SPM memory and compression proxy with local provider credentials",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/VeridicalTech/spm-local-proxy.git"
+  },
+  "homepage": "https://github.com/VeridicalTech/spm-local-proxy#readme",
+  "bugs": {
+    "url": "https://github.com/VeridicalTech/spm-local-proxy/issues"
+  },
+  "engines": {
+    "node": ">=22.15"
+  },
+  "bin": {
+    "spm": "bin/spm.js",
+    "spm-local-proxy": "bin/spm.js"
+  },
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test",
+    "prepack": "npm test"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "keywords": [
+    "spm",
+    "memory",
+    "llm",
+    "proxy",
+    "codex",
+    "claude-code",
+    "byo"
+  ]
+}

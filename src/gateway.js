@@ -1,0 +1,432 @@
+import { randomUUID, timingSafeEqual } from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { zstdDecompressSync } from "node:zlib";
+
+import { HostedMemoryClient, memorySourceId } from "./memory.js";
+import {
+  ProjectionError,
+  compressProjection,
+  estimateTokens,
+  patchedBody,
+  projectRequest,
+} from "./projection.js";
+import { requestProvider } from "./provider.js";
+
+const MAX_BODY_BYTES = 10 * 1024 * 1024;
+const POST_ROUTES = new Map([
+  ["/v1/chat/completions", ["chat", "/chat/completions"]],
+  ["/v1/responses", ["responses", "/responses"]],
+  ["/v1/messages", ["messages", "/messages"]],
+]);
+const LOOPBACK = new Set(["127.0.0.1", "::1", "localhost"]);
+
+function constantEqual(left, right) {
+  const a = Buffer.from(left || "");
+  const b = Buffer.from(right || "");
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function incomingToken(request) {
+  const authorization = request.headers.authorization || "";
+  const [scheme, value] = authorization.split(/\s+/, 2);
+  const bearer = scheme?.toLowerCase() === "bearer" ? value : "";
+  return [bearer, request.headers["x-api-key"] || ""];
+}
+
+function authenticate(request, config) {
+  if (!incomingToken(request).some((value) => value && constantEqual(value, config.proxy.localToken))) {
+    const error = new Error("Local Proxy authentication failed");
+    error.code = "spm_local_auth_invalid";
+    error.statusCode = 401;
+    throw error;
+  }
+}
+
+function requestHost(request) {
+  try {
+    return new URL(`http://${request.headers.host || ""}`).hostname.replace(/^\[|\]$/g, "");
+  } catch {
+    return "";
+  }
+}
+
+function errorPayload(protocol, code, message) {
+  if (protocol === "messages") {
+    return { type: "error", error: { type: code, message } };
+  }
+  return { error: { message, type: code, code } };
+}
+
+function sendJson(response, statusCode, payload, headers = {}) {
+  const body = Buffer.from(JSON.stringify(payload), "utf8");
+  response.writeHead(statusCode, {
+    "content-type": "application/json",
+    "content-length": String(body.length),
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+    ...headers,
+  });
+  response.end(body);
+}
+
+async function readRequestBody(request) {
+  const declared = Number(request.headers["content-length"] || 0);
+  if (declared > MAX_BODY_BYTES) throw Object.assign(new Error("Request body is too large"), { code: "spm_request_too_large", statusCode: 413 });
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of request) {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) throw Object.assign(new Error("Request body is too large"), { code: "spm_request_too_large", statusCode: 413 });
+    chunks.push(chunk);
+  }
+  let bytes = Buffer.concat(chunks);
+  if (bytes.subarray(0, 4).equals(Buffer.from([0x28, 0xb5, 0x2f, 0xfd]))) {
+    try {
+      bytes = zstdDecompressSync(bytes, { maxOutputLength: MAX_BODY_BYTES + 1 });
+    } catch (cause) {
+      throw Object.assign(new Error("Request body decompression failed"), { code: "spm_invalid_request", statusCode: 422, cause });
+    }
+    if (bytes.length > MAX_BODY_BYTES) throw Object.assign(new Error("Decompressed request body is too large"), { code: "spm_request_too_large", statusCode: 413 });
+  }
+  try {
+    const body = JSON.parse(bytes.toString("utf8"));
+    if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("not an object");
+    return body;
+  } catch (cause) {
+    throw Object.assign(new Error("Request body must be a JSON object"), { code: "spm_invalid_request", statusCode: 422, cause });
+  }
+}
+
+function requestModes(request, config) {
+  const memoryMode = String(request.headers["x-spm-memory-mode"] || config.proxy.memoryMode).toLowerCase();
+  const compressionMode = String(request.headers["x-spm-compression-mode"] || config.proxy.compressionMode).toLowerCase();
+  if (!["off", "read", "write", "read-write"].includes(memoryMode)) {
+    throw Object.assign(new Error("Unsupported memory mode"), { code: "spm_invalid_memory_mode", statusCode: 422 });
+  }
+  if (!["passthrough", "shadow", "deterministic"].includes(compressionMode)) {
+    throw Object.assign(new Error("Unsupported compression mode"), { code: "spm_invalid_compression_mode", statusCode: 422 });
+  }
+  return { memoryMode, compressionMode };
+}
+
+function forwardHeaders(headers) {
+  const denied = new Set(["authorization", "x-api-key", "host", "origin", "content-length", "content-encoding"]);
+  const output = {};
+  for (const [key, value] of Object.entries(headers)) {
+    const lower = key.toLowerCase();
+    if (!denied.has(lower)
+      && !["cf-", "x-forwarded-", "x-spm-", "x-vercel-"].some((prefix) => lower.startsWith(prefix))) {
+      output[lower] = Array.isArray(value) ? value.join(", ") : String(value);
+    }
+  }
+  return output;
+}
+
+function truncateTokens(text, maxTokens) {
+  const bytes = Buffer.from(text, "utf8").subarray(0, maxTokens * 4);
+  return new TextDecoder("utf-8", { fatal: false }).decode(bytes).replace(/�$/, "");
+}
+
+async function writeChunk(response, chunk) {
+  if (!response.write(chunk)) await once(response, "drain");
+}
+
+async function captureText(memory, text, sourceId) {
+  try {
+    await memory.ingest({ text, sourceId });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function captureInputs(memory, projection) {
+  let ok = true;
+  for (const unit of projection.units) {
+    if (!unit.captureEligible || !unit.text) continue;
+    const id = memorySourceId(`local:${projection.protocol}`, "input", unit.text);
+    ok = await captureText(memory, unit.text, id) && ok;
+  }
+  return ok;
+}
+
+function assistantOutput(protocol, bytes) {
+  let payload;
+  try {
+    payload = JSON.parse(bytes.toString("utf8"));
+  } catch {
+    return "";
+  }
+  if (protocol === "chat") {
+    return Array.isArray(payload.choices) ? payload.choices.flatMap((choice) => {
+      const content = choice?.message?.content;
+      if (typeof content === "string") return [content];
+      if (Array.isArray(content)) return content.filter((block) => typeof block?.text === "string").map((block) => block.text);
+      return [];
+    }).join("\n") : "";
+  }
+  if (protocol === "responses") {
+    if (typeof payload.output_text === "string") return payload.output_text;
+    return Array.isArray(payload.output) ? payload.output.flatMap((item) =>
+      Array.isArray(item?.content) ? item.content.filter((block) => typeof block?.text === "string").map((block) => block.text) : []).join("\n") : "";
+  }
+  return Array.isArray(payload.content)
+    ? payload.content.filter((block) => typeof block?.text === "string").map((block) => block.text).join("\n") : "";
+}
+
+class SseObserver {
+  constructor(protocol) {
+    this.protocol = protocol;
+    this.buffer = Buffer.alloc(0);
+    this.parts = [];
+    this.success = false;
+  }
+
+  feed(chunk) {
+    this.buffer = Buffer.concat([this.buffer, chunk]);
+    while (true) {
+      const lf = this.buffer.indexOf("\n\n");
+      const crlf = this.buffer.indexOf("\r\n\r\n");
+      let index = -1;
+      let width = 0;
+      if (lf >= 0 && (crlf < 0 || lf < crlf)) [index, width] = [lf, 2];
+      else if (crlf >= 0) [index, width] = [crlf, 4];
+      if (index < 0) return;
+      const frame = this.buffer.subarray(0, index);
+      this.buffer = this.buffer.subarray(index + width);
+      this.observe(frame);
+    }
+  }
+
+  append(value) {
+    if (typeof value === "string" && value) this.parts.push(value);
+  }
+
+  observe(frame) {
+    const data = frame.toString("utf8").replaceAll("\r\n", "\n").split("\n")
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trimStart()).join("\n");
+    if (!data) return;
+    if (this.protocol === "chat" && data.trim() === "[DONE]") {
+      this.success = true;
+      return;
+    }
+    let event;
+    try { event = JSON.parse(data); } catch { return; }
+    if (this.protocol === "chat") {
+      for (const choice of Array.isArray(event.choices) ? event.choices : []) {
+        this.append(choice?.delta?.content);
+        for (const call of Array.isArray(choice?.delta?.tool_calls) ? choice.delta.tool_calls : []) {
+          this.append(call?.function?.arguments);
+        }
+      }
+      return;
+    }
+    if (this.protocol === "responses") {
+      if (String(event.type || "").endsWith(".delta")) this.append(event.delta);
+      if (event.type === "response.completed") this.success = true;
+      return;
+    }
+    if (event.type === "content_block_delta") {
+      this.append(event.delta?.text);
+      this.append(event.delta?.partial_json);
+    }
+    if (event.type === "message_stop") this.success = true;
+  }
+}
+
+function spmHeaders({ requestId, memoryMode, memoryState, compressionMode, original, forwarded, recalled }) {
+  return {
+    "x-spm-local-proxy": "v1",
+    "x-spm-request-id": requestId,
+    "x-spm-memory-mode": memoryMode,
+    "x-spm-memory-state": memoryState,
+    "x-spm-compression-mode": compressionMode,
+    "x-spm-original-input-tokens": String(original),
+    "x-spm-forwarded-input-tokens": String(forwarded),
+    "x-spm-recalled-tokens": String(recalled),
+  };
+}
+
+function writeUpstreamHeaders(response, upstream, extra = {}) {
+  const safe = {};
+  const denied = new Set(["connection", "content-length", "set-cookie", "transfer-encoding"]);
+  for (const [key, value] of Object.entries(upstream.headers || {})) {
+    if (!denied.has(key.toLowerCase())) safe[key.toLowerCase()] = value;
+  }
+  response.writeHead(upstream.statusCode, {
+    ...safe,
+    ...extra,
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+  });
+}
+
+async function relayModelRequest(request, response, config, providerRequest) {
+  authenticate(request, config);
+  const local = new URL(request.url, "http://localhost");
+  const route = `${local.pathname.replace(/^\/v1/, "")}${local.search}`;
+  const upstream = await providerRequest({
+    config, method: "GET", route, headers: forwardHeaders(request.headers),
+  });
+  writeUpstreamHeaders(response, upstream, { "x-spm-local-proxy": "v1" });
+  try {
+    for await (const chunk of upstream.body) await writeChunk(response, chunk);
+    response.end();
+  } finally {
+    upstream.close?.();
+  }
+}
+
+async function handleModelPost(request, response, config, memory, providerRequest, protocol, route) {
+  authenticate(request, config);
+  const body = await readRequestBody(request);
+  const projection = projectRequest(protocol, body);
+  const { memoryMode, compressionMode } = requestModes(request, config);
+  const original = estimateTokens(body);
+  let recalledContext = "";
+  let recallFailed = false;
+  const projectionBypass = projection.decision === "bypass";
+  if (!projectionBypass && memoryMode.includes("read") && projection.newestUserText) {
+    try {
+      recalledContext = truncateTokens(await memory.recall({
+        query: projection.newestUserText,
+        contextTokens: original,
+      }), config.proxy.maxRecalledTokens);
+    } catch {
+      recallFailed = true;
+    }
+  }
+  const compression = compressProjection(projection, {
+    inputBudget: config.proxy.inputBudgetTokens,
+    recalledContext,
+  });
+  const deterministicBypass = compressionMode === "deterministic" && compression.mode === "bypass";
+  let effectiveCompression = compressionMode;
+  let forwardedBody;
+  if (recallFailed || projectionBypass || deterministicBypass) {
+    effectiveCompression = "passthrough";
+    forwardedBody = structuredClone(body);
+  } else if (compressionMode === "deterministic") {
+    forwardedBody = compression.body;
+  } else if (compressionMode === "passthrough" && recalledContext) {
+    forwardedBody = patchedBody(projection, { untrustedContext: recalledContext });
+  } else {
+    forwardedBody = structuredClone(body);
+  }
+  let inputCaptureOk = true;
+  if (memoryMode.includes("write")) inputCaptureOk = await captureInputs(memory, projection);
+  const upstream = await providerRequest({
+    config,
+    method: "POST",
+    route,
+    body: forwardedBody,
+    headers: forwardHeaders(request.headers),
+  });
+  const requestId = String(request.headers["x-request-id"] || `spm_local_${randomUUID()}`);
+  const metrics = {
+    requestId,
+    memoryMode,
+    compressionMode: effectiveCompression,
+    original,
+    forwarded: estimateTokens(forwardedBody),
+    recalled: estimateTokens(recalledContext),
+  };
+  if (body.stream === true) {
+    const observer = new SseObserver(protocol);
+    const state = recallFailed || !inputCaptureOk ? "degraded"
+      : memoryMode.includes("write") ? "pending"
+        : metrics.recalled ? "recalled" : memoryMode.includes("read") ? "empty" : "off";
+    writeUpstreamHeaders(response, upstream, spmHeaders({ ...metrics, memoryState: state }));
+    try {
+      for await (const chunk of upstream.body) {
+        observer.feed(chunk);
+        await writeChunk(response, chunk);
+      }
+      response.end();
+    } finally {
+      upstream.close?.();
+      if (memoryMode.includes("write") && observer.success && observer.parts.length) {
+        const text = observer.parts.join("");
+        await captureText(memory, text, memorySourceId("local", "assistant", text));
+      }
+    }
+    return;
+  }
+  const chunks = [];
+  try {
+    for await (const chunk of upstream.body) chunks.push(chunk);
+  } finally {
+    upstream.close?.();
+  }
+  const bytes = Buffer.concat(chunks);
+  let outputCaptureOk = true;
+  if (memoryMode.includes("write") && upstream.statusCode >= 200 && upstream.statusCode < 300) {
+    const text = assistantOutput(protocol, bytes);
+    if (text) outputCaptureOk = await captureText(memory, text, memorySourceId("local", "assistant", text));
+  }
+  const state = recallFailed || !inputCaptureOk || !outputCaptureOk ? "degraded"
+    : memoryMode.includes("write") ? "captured"
+      : metrics.recalled ? "recalled" : memoryMode.includes("read") ? "empty" : "off";
+  writeUpstreamHeaders(response, upstream, spmHeaders({ ...metrics, memoryState: state }));
+  response.end(bytes);
+}
+
+export function createGateway({
+  config,
+  memory = new HostedMemoryClient({ baseUrl: config.spm.baseUrl, apiKey: config.spm.apiKey }),
+  providerRequest = requestProvider,
+} = {}) {
+  return createServer(async (request, response) => {
+    let protocol = "chat";
+    try {
+      const host = requestHost(request);
+      if (!LOOPBACK.has(host)) throw Object.assign(new Error("Local Proxy Host is forbidden"), { code: "spm_local_host_forbidden", statusCode: 403 });
+      if (request.headers.origin) throw Object.assign(new Error("Browser-origin requests are forbidden"), { code: "spm_local_browser_forbidden", statusCode: 403 });
+      const local = new URL(request.url, "http://localhost");
+      if (request.method === "GET" && ["/health", "/livez"].includes(local.pathname)) {
+        sendJson(response, 200, local.pathname === "/livez" ? { status: "ok" } : {
+          status: "ok",
+          provider: config.provider.id,
+          base_url: config.provider.baseUrl,
+          api_style: config.provider.apiStyle,
+          models: "downstream",
+        });
+        return;
+      }
+      if (request.method === "GET" && /^\/v1\/models(?:\/|$)/.test(local.pathname)) {
+        await relayModelRequest(request, response, config, providerRequest);
+        return;
+      }
+      const target = POST_ROUTES.get(local.pathname);
+      if (request.method !== "POST" || !target) {
+        sendJson(response, 404, errorPayload("chat", "spm_not_found", "Route not found"));
+        return;
+      }
+      [protocol] = target;
+      const expected = protocol === "messages" ? "anthropic_messages" : "openai_compatible";
+      if (config.provider.apiStyle !== expected) {
+        throw Object.assign(new Error("Request protocol is incompatible with the configured provider"), { code: "spm_provider_route_invalid", statusCode: 422 });
+      }
+      await handleModelPost(request, response, config, memory, providerRequest, protocol, target[1]);
+    } catch (error) {
+      if (response.headersSent) {
+        response.destroy();
+        return;
+      }
+      const code = error instanceof ProjectionError ? error.code : error.code || "spm_local_proxy_unavailable";
+      const status = error instanceof ProjectionError ? 422 : error.statusCode || 503;
+      const message = status >= 500 ? "Local Proxy request failed" : error.message;
+      sendJson(response, status, errorPayload(protocol, code, message));
+    }
+  });
+}
+
+export async function listenGateway(server, { host, port }) {
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, host, resolve);
+  });
+  return server;
+}
