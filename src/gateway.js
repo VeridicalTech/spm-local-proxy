@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { zstdDecompressSync } from "node:zlib";
 
-import { HostedMemoryClient, memorySourceId } from "./memory.js";
+import { HostedMemoryClient, memorySourceId, memorySourceIds } from "./memory.js";
 import {
   ProjectionError,
   compressProjection,
@@ -132,9 +132,9 @@ async function writeChunk(response, chunk) {
   if (!response.write(chunk)) await once(response, "drain");
 }
 
-async function captureText(memory, text, sourceId) {
+async function captureText(memory, text, sourceId, sourceKind = "", roleSpans = []) {
   try {
-    await memory.ingest({ text, sourceId });
+    await memory.ingest({ text, sourceId, sourceKind, roleSpans });
     return true;
   } catch {
     return false;
@@ -145,10 +145,37 @@ async function captureInputs(memory, projection) {
   let ok = true;
   for (const unit of projection.units) {
     if (!unit.captureEligible || !unit.text) continue;
-    const id = memorySourceId(`local:${projection.protocol}`, "input", unit.text);
-    ok = await captureText(memory, unit.text, id) && ok;
+    const id = inputSourceId(projection, unit);
+    ok = await captureText(memory, unit.text, id, "input", unit.roleSpans) && ok;
   }
   return ok;
+}
+
+function normalizeRecallOutcome(value) {
+  if (typeof value === "string") {
+    return { text: value, status: "legacy", gateReason: "legacy_unstructured", evidenceRefs: [] };
+  }
+  if (!value || typeof value !== "object" || typeof value.text !== "string") {
+    throw new Error("SPM recall returned an unsupported value");
+  }
+  return {
+    text: value.text,
+    status: String(value.status || "empty"),
+    gateReason: String(value.gateReason || "unknown"),
+    evidenceRefs: Array.isArray(value.evidenceRefs) ? value.evidenceRefs : [],
+  };
+}
+
+function inputSourceId(projection, unit) {
+  return memorySourceId(
+    `local:${projection.protocol}`,
+    "input",
+    JSON.stringify({ roles: unit.sourceRoles, text: unit.text }),
+  );
+}
+
+function legacyInputSourceId(projection, unit) {
+  return memorySourceId(`local:${projection.protocol}`, "input", unit.text);
 }
 
 function assistantOutput(protocol, bytes) {
@@ -162,17 +189,23 @@ function assistantOutput(protocol, bytes) {
     return Array.isArray(payload.choices) ? payload.choices.flatMap((choice) => {
       const content = choice?.message?.content;
       if (typeof content === "string") return [content];
-      if (Array.isArray(content)) return content.filter((block) => typeof block?.text === "string").map((block) => block.text);
+      if (Array.isArray(content)) return content
+        .filter((block) => block?.type === "text" && typeof block.text === "string")
+        .map((block) => block.text);
       return [];
     }).join("\n") : "";
   }
   if (protocol === "responses") {
     if (typeof payload.output_text === "string") return payload.output_text;
-    return Array.isArray(payload.output) ? payload.output.flatMap((item) =>
-      Array.isArray(item?.content) ? item.content.filter((block) => typeof block?.text === "string").map((block) => block.text) : []).join("\n") : "";
+    return Array.isArray(payload.output) ? payload.output
+      .filter((item) => item?.type === "message" && [undefined, "assistant"].includes(item.role))
+      .flatMap((item) => Array.isArray(item.content) ? item.content
+        .filter((block) => block?.type === "output_text" && typeof block.text === "string")
+        .map((block) => block.text) : []).join("\n") : "";
   }
   return Array.isArray(payload.content)
-    ? payload.content.filter((block) => typeof block?.text === "string").map((block) => block.text).join("\n") : "";
+    ? payload.content.filter((block) => block?.type === "text" && typeof block.text === "string")
+      .map((block) => block.text).join("\n") : "";
 }
 
 class SseObserver {
@@ -217,32 +250,29 @@ class SseObserver {
     if (this.protocol === "chat") {
       for (const choice of Array.isArray(event.choices) ? event.choices : []) {
         this.append(choice?.delta?.content);
-        for (const call of Array.isArray(choice?.delta?.tool_calls) ? choice.delta.tool_calls : []) {
-          this.append(call?.function?.arguments);
-        }
       }
       return;
     }
     if (this.protocol === "responses") {
-      if (String(event.type || "").endsWith(".delta")) this.append(event.delta);
+      if (event.type === "response.output_text.delta") this.append(event.delta);
       if (event.type === "response.completed") this.success = true;
       return;
     }
-    if (event.type === "content_block_delta") {
+    if (event.type === "content_block_delta" && event.delta?.type === "text_delta") {
       this.append(event.delta?.text);
-      this.append(event.delta?.partial_json);
     }
     if (event.type === "message_stop") this.success = true;
   }
 }
 
-function spmHeaders({ requestId, memoryMode, memoryState, compressionMode, original, forwarded, recalled }) {
+function spmHeaders({ requestId, memoryMode, memoryState, compressionMode, continuityState, original, forwarded, recalled }) {
   return {
     "x-spm-local-proxy": "v1",
     "x-spm-request-id": requestId,
     "x-spm-memory-mode": memoryMode,
     "x-spm-memory-state": memoryState,
     "x-spm-compression-mode": compressionMode,
+    "x-spm-continuity-state": continuityState,
     "x-spm-original-input-tokens": String(original),
     "x-spm-forwarded-input-tokens": String(forwarded),
     "x-spm-recalled-tokens": String(recalled),
@@ -286,14 +316,18 @@ async function handleModelPost(request, response, config, memory, providerReques
   const { memoryMode, compressionMode } = requestModes(request, config);
   const original = estimateTokens(body);
   let recalledContext = "";
+  let recallOutcome = { text: "", status: "off", gateReason: "memory_read_disabled", evidenceRefs: [] };
   let recallFailed = false;
   const projectionBypass = projection.decision === "bypass";
   if (!projectionBypass && memoryMode.includes("read") && projection.newestUserText) {
     try {
-      recalledContext = truncateTokens(await memory.recall({
+      recallOutcome = normalizeRecallOutcome(await memory.recall({
         query: projection.newestUserText,
         contextTokens: original,
-      }), config.proxy.maxRecalledTokens);
+      }));
+      recalledContext = recallOutcome.status === "recalled" && recallOutcome.gateReason === "passed"
+        ? truncateTokens(recallOutcome.text, config.proxy.maxRecalledTokens)
+        : "";
     } catch {
       recallFailed = true;
     }
@@ -301,19 +335,40 @@ async function handleModelPost(request, response, config, memory, providerReques
   const compression = compressProjection(projection, {
     inputBudget: config.proxy.inputBudgetTokens,
     recalledContext,
+    keepRecentEligible: 2,
   });
   const deterministicBypass = compressionMode === "deterministic" && compression.mode === "bypass";
   let effectiveCompression = compressionMode;
+  let continuityState = "not_applicable";
   let forwardedBody;
-  if (recallFailed || projectionBypass || deterministicBypass) {
+  const removedSourceIds = new Set(compression.removedUnitIndexes.flatMap((index) => {
+    const unit = projection.units[index];
+    return [inputSourceId(projection, unit), legacyInputSourceId(projection, unit)]
+      .flatMap((sourceId) => memorySourceIds(sourceId, unit.text));
+  }));
+  const recallCoversRemoval = recallOutcome.evidenceRefs
+    .some((item) => removedSourceIds.has(item.sourceId));
+  const recallPassed = recallOutcome.status === "recalled"
+    && recallOutcome.gateReason === "passed";
+  const unprovenRemoval = compressionMode === "deterministic"
+    && compression.removedUnitCount > 0
+    && (!recalledContext || !recallPassed || !recallCoversRemoval);
+  if (recallFailed || projectionBypass || deterministicBypass || unprovenRemoval) {
     effectiveCompression = "passthrough";
     forwardedBody = structuredClone(body);
+    continuityState = recallFailed ? "bypassed_recall_degraded"
+      : projectionBypass ? "bypassed_provider_state"
+        : deterministicBypass ? "bypassed_protected_context"
+          : !recalledContext ? "bypassed_empty_recall" : "bypassed_unproven_recall";
   } else if (compressionMode === "deterministic") {
     forwardedBody = compression.body;
+    continuityState = compression.removedUnitCount ? "committed" : "not_needed";
   } else if (compressionMode === "passthrough" && recalledContext) {
     forwardedBody = patchedBody(projection, { untrustedContext: recalledContext });
+    continuityState = "not_applicable";
   } else {
     forwardedBody = structuredClone(body);
+    continuityState = compressionMode === "shadow" ? "shadow_only" : "not_applicable";
   }
   let inputCaptureOk = true;
   if (memoryMode.includes("write")) inputCaptureOk = await captureInputs(memory, projection);
@@ -329,6 +384,7 @@ async function handleModelPost(request, response, config, memory, providerReques
     requestId,
     memoryMode,
     compressionMode: effectiveCompression,
+    continuityState,
     original,
     forwarded: estimateTokens(forwardedBody),
     recalled: estimateTokens(recalledContext),
@@ -349,7 +405,13 @@ async function handleModelPost(request, response, config, memory, providerReques
       upstream.close?.();
       if (memoryMode.includes("write") && observer.success && observer.parts.length) {
         const text = observer.parts.join("");
-        await captureText(memory, text, memorySourceId("local", "assistant", text));
+        await captureText(
+          memory,
+          text,
+          memorySourceId("local", "assistant", text),
+          "assistant",
+          [["assistant", 0, [...text].length]],
+        );
       }
     }
     return;
@@ -364,7 +426,13 @@ async function handleModelPost(request, response, config, memory, providerReques
   let outputCaptureOk = true;
   if (memoryMode.includes("write") && upstream.statusCode >= 200 && upstream.statusCode < 300) {
     const text = assistantOutput(protocol, bytes);
-    if (text) outputCaptureOk = await captureText(memory, text, memorySourceId("local", "assistant", text));
+    if (text) outputCaptureOk = await captureText(
+      memory,
+      text,
+      memorySourceId("local", "assistant", text),
+      "assistant",
+      [["assistant", 0, [...text].length]],
+    );
   }
   const state = recallFailed || !inputCaptureOk || !outputCaptureOk ? "degraded"
     : memoryMode.includes("write") ? "captured"

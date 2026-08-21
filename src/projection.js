@@ -9,6 +9,10 @@ function clone(value) {
   return structuredClone(value);
 }
 
+function textLength(value) {
+  return [...value].length;
+}
+
 function extractText(content) {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
@@ -62,8 +66,9 @@ function groupExchanges(items, {
       const text = captureTexts[index];
       if (!text) continue;
       if (kept) offset += 1;
-      roleSpans.push([roles[index], offset, offset + text.length]);
-      offset += text.length;
+      const length = textLength(text);
+      roleSpans.push([roles[index], offset, offset + length]);
+      offset += length;
       kept = true;
     }
     units.push({
@@ -131,7 +136,7 @@ export function projectRequest(protocol, body) {
     } else if (typeof body.input === "string") {
       units = [{
         itemIndexes: [0], sourceRoles: ["user"], text: body.input,
-        eligible: true, captureEligible: true, roleSpans: [["user", 0, body.input.length]],
+        eligible: true, captureEligible: true, roleSpans: [["user", 0, textLength(body.input)]],
       }];
     } else {
       units = groupExchanges(body.input, {
@@ -205,17 +210,23 @@ export function estimateTokens(value) {
   return text ? Math.max(1, Math.ceil(Buffer.byteLength(text, "utf8") / 4)) : 0;
 }
 
-export function compressProjection(projection, { inputBudget, recalledContext = "" }) {
+export function compressProjection(projection, {
+  inputBudget,
+  recalledContext = "",
+  keepRecentEligible = 0,
+}) {
   const originalInputTokens = estimateTokens(projection.body);
   if (projection.decision === "bypass") {
     return {
       body: clone(projection.body), mode: "bypass", removedUnitCount: 0,
       originalInputTokens, forwardedInputTokens: originalInputTokens, recalledTokens: 0,
+      removedUnitIndexes: [],
     };
   }
   const removable = projection.units
     .map((unit, index) => unit.eligible ? index : null)
     .filter((index) => index !== null);
+  removable.splice(Math.max(0, removable.length - keepRecentEligible));
   const removed = [];
   let candidate = patchedBody(projection, { untrustedContext: recalledContext });
   for (const unitIndex of removable) {
@@ -227,6 +238,7 @@ export function compressProjection(projection, { inputBudget, recalledContext = 
     return {
       body: clone(projection.body), mode: "bypass", removedUnitCount: 0,
       originalInputTokens, forwardedInputTokens: originalInputTokens, recalledTokens: 0,
+      removedUnitIndexes: [],
     };
   }
   return {
@@ -236,5 +248,6 @@ export function compressProjection(projection, { inputBudget, recalledContext = 
     originalInputTokens,
     forwardedInputTokens: estimateTokens(candidate),
     recalledTokens: estimateTokens(recalledContext),
+    removedUnitIndexes: removed,
   };
 }

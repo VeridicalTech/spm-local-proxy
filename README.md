@@ -95,3 +95,24 @@ service and remove the provider/SPM keys from the downstream harness process.
 
 SPM still receives recall queries and memory content. This package keeps the
 provider credential local; it is not an offline or zero-disclosure memory mode.
+
+## Continuity and capture hygiene in 0.1.1
+
+Version `0.1.1` adds a stricter continuity contract:
+
+- keep the two most recent eligible complete exchanges;
+- remove older history only when recall returns `status=recalled`,
+  `gate_reason=passed`, and evidence from the exact removal set;
+- preserve the full request on empty, degraded, unrelated, protected-context,
+  or provider-managed recall paths;
+- emit `x-spm-continuity-state` with the commit or safe-bypass reason;
+- transport `source_kind` and `role_spans` to hosted ingest while retaining a
+  stable identity for exact repeated content.
+
+The same release narrows streamed assistant capture to visible Chat content,
+Responses `output_text`, and Anthropic `text_delta`. Reasoning/thinking, tool
+arguments, signatures, and partial JSON are not sent to memory. These changes
+are covered by the repository's 32-test Local Proxy suite. The continuity gate
+also recognizes deterministic input identities created by `0.1.0`, so an
+upgrade does not require old content to be re-ingested before it can prove
+continuity.

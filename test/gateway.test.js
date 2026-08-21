@@ -5,6 +5,7 @@ import { zstdCompressSync } from "node:zlib";
 
 import { validateConfig } from "../src/config.js";
 import { createGateway, listenGateway } from "../src/gateway.js";
+import { HostedMemoryClient, memorySourceId } from "../src/memory.js";
 
 function config(overrides = {}) {
   const base = {
@@ -38,16 +39,22 @@ function config(overrides = {}) {
 }
 
 class Memory {
-  constructor() {
+  constructor(evidenceSourceId = "") {
     this.recallCalls = [];
     this.ingests = [];
     this.failRecall = false;
+    this.evidenceSourceId = evidenceSourceId;
   }
 
   async recall(args) {
     this.recallCalls.push(args);
     if (this.failRecall) throw new Error("memory unavailable");
-    return "remembered preference";
+    return {
+      text: "remembered preference",
+      status: "recalled",
+      gateReason: "passed",
+      evidenceRefs: this.evidenceSourceId ? [{ sourceId: this.evidenceSourceId, readToken: "token" }] : [],
+    };
   }
 
   async ingest(args) {
@@ -113,12 +120,26 @@ test("GET /v1/models is relayed byte-for-byte and never touches memory", async (
 });
 
 test("Chat compression preserves the harness-selected model and unknown fields", async (t) => {
-  const proxy = await running(t);
+  const oldQuestion = "old question ".repeat(50);
+  const oldAnswer = "old answer ".repeat(50);
+  const oldSource = memorySourceId(
+    "local:chat",
+    "input",
+    JSON.stringify({ roles: ["user", "assistant"], text: `${oldQuestion}\n${oldAnswer}` }),
+  );
+  const proxy = await running(t, {
+    memory: new Memory(oldSource),
+    config: config({ proxy: { inputBudgetTokens: 250 } }),
+  });
   const body = {
     model: "chosen-entirely-by-harness",
     messages: [
-      { role: "user", content: "old question ".repeat(50) },
-      { role: "assistant", content: "old answer ".repeat(50) },
+      { role: "user", content: oldQuestion },
+      { role: "assistant", content: oldAnswer },
+      { role: "user", content: "middle question" },
+      { role: "assistant", content: "middle answer" },
+      { role: "user", content: "recent question" },
+      { role: "assistant", content: "recent answer" },
       { role: "user", content: "latest question" },
     ],
     future_option: { opaque: true },
@@ -139,6 +160,143 @@ test("Chat compression preserves the harness-selected model and unknown fields",
     < Number(response.headers.get("x-spm-original-input-tokens")));
   const responseBytes = Buffer.from(await response.arrayBuffer());
   assert.match(responseBytes.toString(), /"unknown":\{"preserved":true\}/);
+});
+
+test("chunk evidence can authorize removal of a source longer than 12k code points", async (t) => {
+  const oldQuestion = `${"old".repeat(4_100)}😀`;
+  const oldAnswer = "long source answer";
+  const oldSource = memorySourceId(
+    "local:chat",
+    "input",
+    JSON.stringify({ roles: ["user", "assistant"], text: `${oldQuestion}\n${oldAnswer}` }),
+  );
+  const proxy = await running(t, {
+    memory: new Memory(`${oldSource}:0`),
+    config: config({ proxy: { inputBudgetTokens: 250 } }),
+  });
+  const body = {
+    model: "client-model",
+    messages: [
+      { role: "user", content: oldQuestion },
+      { role: "assistant", content: oldAnswer },
+      { role: "user", content: "middle question" },
+      { role: "assistant", content: "middle answer" },
+      { role: "user", content: "recent question" },
+      { role: "assistant", content: "recent answer" },
+      { role: "user", content: "latest question" },
+    ],
+  };
+  const response = await fetch(`${proxy.baseUrl}/v1/chat/completions`, {
+    method: "POST",
+    headers: { ...auth(), "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("x-spm-continuity-state"), "committed");
+  assert.ok(!proxy.providerRequest.calls[0].body.messages.some(
+    (item) => item.content === oldQuestion,
+  ));
+});
+
+test("legacy 0.1.0 input identity can authorize the first upgraded request", async (t) => {
+  const oldQuestion = "legacy question ".repeat(50);
+  const oldAnswer = "legacy answer ".repeat(50);
+  const legacySource = memorySourceId(
+    "local:chat",
+    "input",
+    `${oldQuestion}\n${oldAnswer}`,
+  );
+  const proxy = await running(t, {
+    memory: new Memory(legacySource),
+    config: config({ proxy: { inputBudgetTokens: 250 } }),
+  });
+  const body = {
+    model: "client-model",
+    messages: [
+      { role: "user", content: oldQuestion },
+      { role: "assistant", content: oldAnswer },
+      { role: "user", content: "middle question" },
+      { role: "assistant", content: "middle answer" },
+      { role: "user", content: "recent question" },
+      { role: "assistant", content: "recent answer" },
+      { role: "user", content: "latest question" },
+    ],
+  };
+  const response = await fetch(`${proxy.baseUrl}/v1/chat/completions`, {
+    method: "POST",
+    headers: { ...auth(), "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("x-spm-continuity-state"), "committed");
+  assert.ok(!proxy.providerRequest.calls[0].body.messages.some(
+    (item) => item.content === oldQuestion,
+  ));
+});
+
+test("empty or unrelated recall never authorizes local compression", async (t) => {
+  const body = {
+    model: "client-model",
+    messages: [
+      { role: "user", content: "old ".repeat(100) },
+      { role: "assistant", content: "answer ".repeat(100) },
+      { role: "user", content: "middle" },
+      { role: "assistant", content: "middle answer" },
+      { role: "user", content: "recent" },
+      { role: "assistant", content: "recent answer" },
+      { role: "user", content: "latest" },
+    ],
+  };
+  for (const memory of [new Memory(), new Memory("different-source")]) {
+    const proxy = await running(t, { memory });
+    const response = await fetch(`${proxy.baseUrl}/v1/chat/completions`, {
+      method: "POST", headers: { ...auth(), "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+    assert.deepEqual(proxy.providerRequest.calls[0].body, body);
+    assert.match(response.headers.get("x-spm-continuity-state"), /^bypassed_/);
+  }
+});
+
+test("non-passed local recall cannot authorize compression", async (t) => {
+  const memory = new Memory();
+  const body = {
+    model: "client-model",
+    messages: [
+      { role: "user", content: "old ".repeat(100) },
+      { role: "assistant", content: "answer ".repeat(100) },
+      { role: "user", content: "middle" },
+      { role: "assistant", content: "middle answer" },
+      { role: "user", content: "recent" },
+      { role: "assistant", content: "recent answer" },
+      { role: "user", content: "latest" },
+    ],
+  };
+  const oldSource = memorySourceId(
+    "local:chat",
+    "input",
+    JSON.stringify({
+      roles: ["user", "assistant"],
+      text: `${body.messages[0].content}\n${body.messages[1].content}`,
+    }),
+  );
+  memory.recall = async (args) => {
+    memory.recallCalls.push(args);
+    return {
+      text: "unverified",
+      status: "empty",
+      gateReason: "low_trust",
+      evidenceRefs: [{ sourceId: oldSource, readToken: "invalid" }],
+    };
+  };
+  const proxy = await running(t, {
+    memory,
+    config: config({ proxy: { inputBudgetTokens: 250 } }),
+  });
+  const response = await fetch(`${proxy.baseUrl}/v1/chat/completions`, {
+    method: "POST", headers: { ...auth(), "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  assert.deepEqual(proxy.providerRequest.calls[0].body, body);
+  assert.equal(response.headers.get("x-spm-continuity-state"), "bypassed_empty_recall");
 });
 
 test("recall failure and provider-managed state both forward the original model body", async (t) => {
@@ -187,6 +345,28 @@ test("Responses SSE bytes and reasoning identifiers are preserved", async (t) =>
   assert.match(bytes.toString(), /reasoning-0/);
   assert.equal(proxy.providerRequest.calls[0].body.model, "stream-model");
   assert.ok(proxy.memory.ingests.some(({ text }) => text === "hello"));
+});
+
+test("stream capture excludes reasoning and tool protocol state", async (t) => {
+  const chunks = [
+    Buffer.from('data: {"type":"response.reasoning_summary_text.delta","delta":"PRIVATE_REASONING"}\n\n'),
+    Buffer.from('data: {"type":"response.function_call_arguments.delta","delta":"PRIVATE_TOOL"}\n\n'),
+    Buffer.from('data: {"type":"response.output_text.delta","delta":"VISIBLE"}\n\n'),
+    Buffer.from('data: {"type":"response.completed","response":{}}\n\n'),
+  ];
+  const proxy = await running(t, {
+    config: config({ proxy: { inputBudgetTokens: 1000 } }),
+    providerRequest: provider(() => ({ chunks, headers: { "content-type": "text/event-stream" } })),
+  });
+  const response = await fetch(`${proxy.baseUrl}/v1/responses`, {
+    method: "POST",
+    headers: { ...auth(), "content-type": "application/json" },
+    body: JSON.stringify({ model: "stream-model", input: "hello", stream: true }),
+  });
+  await response.arrayBuffer();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(proxy.memory.ingests.some(({ text }) => text === "VISIBLE"));
+  assert.ok(proxy.memory.ingests.every(({ text }) => !text.includes("PRIVATE_")));
 });
 
 test("Codex zstd input is decoded without forwarding Content-Encoding", async (t) => {
@@ -252,4 +432,31 @@ test("missing local auth and browser Origin fail before egress", async (t) => {
   assert.equal(browser.status, 403);
   assert.equal(proxy.providerRequest.calls.length, 0);
   assert.equal(proxy.memory.recallCalls.length, 0);
+});
+
+test("hosted memory ingest preserves assistant provenance across chunks", async () => {
+  const requests = [];
+  const fetchImpl = async (_url, options) => {
+    requests.push(JSON.parse(options.body));
+    return { ok: true, status: 200 };
+  };
+  const memory = new HostedMemoryClient({
+    baseUrl: "https://memory.test",
+    apiKey: "test-key",
+    fetchImpl,
+  });
+  const text = `${"a".repeat(11_999)}😀bcdef`;
+  await memory.ingest({
+    text,
+    sourceId: "source",
+    sourceKind: "assistant",
+    roleSpans: [["assistant", 0, text.length]],
+  });
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests.map((item) => item.source_id), ["source:0", "source:1"]);
+  assert.deepEqual(requests.map((item) => item.source_kind), ["assistant", "assistant"]);
+  assert.deepEqual(requests[0].role_spans, [["assistant", 0, 12_000]]);
+  assert.equal([...requests[0].text].length, 12_000);
+  assert.equal(requests[0].text.endsWith("😀"), true);
+  assert.deepEqual(requests[1].role_spans, [["assistant", 0, 5]]);
 });
