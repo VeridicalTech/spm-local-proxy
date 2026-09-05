@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { zstdDecompressSync } from "node:zlib";
 
 import { HostedMemoryClient, memorySourceId, memorySourceIds } from "./memory.js";
+import { applyElision, elisionCandidates } from "./elision.js";
 import {
   ProjectionError,
   compressProjection,
@@ -265,7 +266,7 @@ class SseObserver {
   }
 }
 
-function spmHeaders({ requestId, memoryMode, memoryState, compressionMode, continuityState, original, forwarded, recalled }) {
+function spmHeaders({ requestId, memoryMode, memoryState, compressionMode, continuityState, original, forwarded, recalled, elidedItems, elidedTokens }) {
   return {
     "x-spm-local-proxy": "v1",
     "x-spm-request-id": requestId,
@@ -276,6 +277,8 @@ function spmHeaders({ requestId, memoryMode, memoryState, compressionMode, conti
     "x-spm-original-input-tokens": String(original),
     "x-spm-forwarded-input-tokens": String(forwarded),
     "x-spm-recalled-tokens": String(recalled),
+    "x-spm-elided-items": String(elidedItems || 0),
+    "x-spm-elided-tokens": String(elidedTokens || 0),
   };
 }
 
@@ -312,8 +315,58 @@ async function relayModelRequest(request, response, config, providerRequest) {
 async function handleModelPost(request, response, config, memory, providerRequest, protocol, route) {
   authenticate(request, config);
   const body = await readRequestBody(request);
-  const projection = projectRequest(protocol, body);
   const { memoryMode, compressionMode } = requestModes(request, config);
+  // Tool-output elision (0.1.2): stub old tool results whose identical
+  // content hosted SPM has already persisted and indexed (Gate C); capture
+  // the rest fire-and-forget so later turns can elide them. Elision runs
+  // before projection/recall/compression, mirroring the hosted gateway;
+  // every downstream path (including compression bypass) forwards the
+  // elided body. Best-effort: any failure leaves the body untouched.
+  let workingBody = body;
+  let elidedInfo = null;
+  if (config.proxy.elisionEnabled && memoryMode.includes("write")) {
+    try {
+      const scope = "local:" + protocol;
+      const [elidable, capturable] = elisionCandidates(protocol, body, {
+        scope,
+        keepRounds: config.proxy.elisionKeepRounds,
+      });
+      let ready = new Set();
+      if (elidable.length) {
+        try {
+          const report = await memory.status(elidable.map((entry) => entry.candidate.sourceId));
+          ready = new Set(report.readySourceIds);
+        } catch {
+          ready = new Set();
+        }
+      }
+      const elideNow = elidable.filter((entry) => ready.has(entry.candidate.sourceId));
+      const captureQueue = [
+        ...capturable,
+        ...elidable.filter((entry) => !ready.has(entry.candidate.sourceId)),
+      ].slice(0, config.proxy.elisionCaptureLimit);
+      for (const { candidate } of captureQueue) {
+        void captureText(
+          memory,
+          candidate.text,
+          candidate.sourceId,
+          "tool_output",
+          [["assistant", 0, [...candidate.text].length]],
+        );
+      }
+      if (elideNow.length) {
+        workingBody = applyElision(protocol, body, { elided: elideNow });
+        elidedInfo = {
+          items: elideNow.length,
+          tokens: elideNow.reduce((sum, entry) => sum + entry.candidate.tokens, 0),
+        };
+      }
+    } catch {
+      workingBody = body;
+      elidedInfo = null;
+    }
+  }
+  const projection = projectRequest(protocol, workingBody);
   const original = estimateTokens(body);
   let recalledContext = "";
   let recallOutcome = { text: "", status: "off", gateReason: "memory_read_disabled", evidenceRefs: [] };
@@ -355,7 +408,7 @@ async function handleModelPost(request, response, config, memory, providerReques
     && (!recalledContext || !recallPassed || !recallCoversRemoval);
   if (recallFailed || projectionBypass || deterministicBypass || unprovenRemoval) {
     effectiveCompression = "passthrough";
-    forwardedBody = structuredClone(body);
+    forwardedBody = structuredClone(workingBody);
     continuityState = recallFailed ? "bypassed_recall_degraded"
       : projectionBypass ? "bypassed_provider_state"
         : deterministicBypass ? "bypassed_protected_context"
@@ -367,9 +420,10 @@ async function handleModelPost(request, response, config, memory, providerReques
     forwardedBody = patchedBody(projection, { untrustedContext: recalledContext });
     continuityState = "not_applicable";
   } else {
-    forwardedBody = structuredClone(body);
+    forwardedBody = structuredClone(workingBody);
     continuityState = compressionMode === "shadow" ? "shadow_only" : "not_applicable";
   }
+  if (elidedInfo && continuityState !== "committed") continuityState = "elided_tool_output";
   let inputCaptureOk = true;
   if (memoryMode.includes("write")) inputCaptureOk = await captureInputs(memory, projection);
   const upstream = await providerRequest({
@@ -388,6 +442,8 @@ async function handleModelPost(request, response, config, memory, providerReques
     original,
     forwarded: estimateTokens(forwardedBody),
     recalled: estimateTokens(recalledContext),
+    elidedItems: elidedInfo ? elidedInfo.items : 0,
+    elidedTokens: elidedInfo ? elidedInfo.tokens : 0,
   };
   if (body.stream === true) {
     const observer = new SseObserver(protocol);

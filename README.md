@@ -116,3 +116,32 @@ are covered by the repository's 32-test Local Proxy suite. The continuity gate
 also recognizes deterministic input identities created by `0.1.0`, so an
 upgrade does not require old content to be re-ingested before it can prove
 continuity.
+
+## Tool-output elision in 0.1.2
+
+Version `0.1.2` ports the hosted gateway's tool-output elision to the local
+path, across all three protocols (Chat Completions tool messages, Responses
+`function_call_output`, Anthropic `tool_result` blocks):
+
+- tool outputs older than `proxy.elisionKeepRounds` assistant rounds
+  (default 4) become candidates;
+- a candidate is replaced by a bounded stub only when the identical content
+  is already persisted in hosted SPM and extraction-ready (readiness is
+  checked per request through the memory status tool); otherwise the full
+  output is kept and captured in the background so a later turn can elide it;
+- Anthropic `tool_use`/`tool_result` pairing is never broken: only the
+  block content is stubbed, and blocks carrying `cache_control` breakpoints
+  are never touched;
+- responses carry `x-spm-elided-items` / `x-spm-elided-tokens`, and
+  `x-spm-continuity-state` reports `elided_tool_output` when a request was
+  served with stubs.
+
+Configuration (all optional):
+
+- `proxy.elisionEnabled` (default `true`);
+- `proxy.elisionKeepRounds` (default `4`);
+- `proxy.elisionCaptureLimit` (default `8`, bounds background capture work
+  per request).
+
+Elision is best-effort: any readiness-check or capture failure leaves the
+request body untouched.

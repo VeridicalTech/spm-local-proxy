@@ -68,6 +68,14 @@ export function validateConfig(input) {
   if (!Number.isInteger(maxRecalledTokens) || maxRecalledTokens < 1) {
     throw new Error("proxy.maxRecalledTokens must be a positive integer");
   }
+  const elisionKeepRounds = Number(proxy.elisionKeepRounds || 4);
+  const elisionCaptureLimit = Number(proxy.elisionCaptureLimit || 8);
+  if (!Number.isInteger(elisionKeepRounds) || elisionKeepRounds < 1) {
+    throw new Error("proxy.elisionKeepRounds must be a positive integer");
+  }
+  if (!Number.isInteger(elisionCaptureLimit) || elisionCaptureLimit < 0) {
+    throw new Error("proxy.elisionCaptureLimit must be a non-negative integer");
+  }
   return {
     version: CONFIG_VERSION,
     spm: {
@@ -95,6 +103,9 @@ export function validateConfig(input) {
         ? proxy.memoryMode : "read-write",
       compressionMode: ["passthrough", "shadow", "deterministic"].includes(proxy.compressionMode)
         ? proxy.compressionMode : "deterministic",
+      elisionEnabled: proxy.elisionEnabled !== false,
+      elisionKeepRounds,
+      elisionCaptureLimit,
     },
   };
 }

@@ -91,6 +91,67 @@ export class HostedMemoryClient {
       if (!response.ok) throw new Error(`SPM ingest returned HTTP ${response.status}`);
     }
   }
+
+  async mcpCall(toolName, args) {
+    const headers = {
+      authorization: "Bearer " + this.apiKey,
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+    };
+    const init = await this.fetchImpl(this.baseUrl + "/mcp", {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(this.timeoutMs),
+      headers,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "spm-local-proxy", version: "0" },
+        },
+      }),
+    });
+    if (!init.ok) throw new Error("SPM MCP initialize returned HTTP " + init.status);
+    const response = await this.fetchImpl(this.baseUrl + "/mcp", {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(this.timeoutMs),
+      headers,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: toolName, arguments: args },
+      }),
+    });
+    if (!response.ok) throw new Error("SPM MCP tools/call returned HTTP " + response.status);
+    const raw = await response.text();
+    for (const line of raw.split(String.fromCharCode(10))) {
+      if (line.startsWith("data:")) return JSON.parse(line.slice(5).trim());
+    }
+    return JSON.parse(raw);
+  }
+
+  // Readiness check (Gate C): which candidate source ids are persisted and
+  // extraction-ready. Elision must only stub outputs the memory plane can
+  // actually serve back.
+  async status(sourceIds) {
+    const result = await this.mcpCall("status", { source_ids: sourceIds });
+    let payload = result && result.result && result.result.structuredContent;
+    if (!payload) {
+      const content = result && result.result && result.result.content;
+      const text = content && content[0] && content[0].text;
+      payload = {};
+      if (typeof text === "string") {
+        try { payload = JSON.parse(text); } catch { payload = {}; }
+      }
+    }
+    const ready = Array.isArray(payload.ready_source_ids) ? payload.ready_source_ids : [];
+    return { readySourceIds: ready.map(String) };
+  }
 }
 
 export function memorySourceId(scope, kind, text) {
