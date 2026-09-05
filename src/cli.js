@@ -1,4 +1,5 @@
 import { access } from "node:fs/promises";
+import { createServer as createProbeServer } from "node:http";
 
 import { getProviderCatalog } from "./catalog.js";
 import {
@@ -9,7 +10,8 @@ import {
   saveConfig,
 } from "./config.js";
 import { createGateway, listenGateway } from "./gateway.js";
-import { blue, logo, promptLine, promptSecret, searchMenu } from "./terminal.js";
+import { HostedMemoryClient } from "./memory.js";
+import { blue, green, logo, promptLine, promptSecret, red, searchMenu, yellow } from "./terminal.js";
 
 const HELP = `Usage: spm [command]
 
@@ -102,13 +104,17 @@ export async function setup({ refresh = false } = {}) {
   );
   const providerApiKey = await promptSecret("Provider API key");
   const spmApiKey = await promptSecret("SPM API key");
+  const userPartition = await promptLine(
+    "End-user partition (optional opaque id; requires the memory:partition scope; empty = tenant default space)",
+    { defaultValue: "" },
+  );
   const customHeaders = selected.custom ? await objectPrompt("Custom headers JSON") : {};
   const queryParams = selected.custom ? await objectPrompt("Query parameters JSON") : {};
   const port = Number(await promptLine("Local Proxy port", { defaultValue: "8765" }));
   const inputBudgetTokens = Number(await promptLine("Compression input budget", { defaultValue: "8192" }));
   const config = await saveConfig({
     version: 1,
-    spm: { apiKey: spmApiKey, baseUrl: "https://api.spmos.ai" },
+    spm: { apiKey: spmApiKey, baseUrl: "https://api.spmos.ai", userPartition },
     provider: {
       id: providerId,
       name: providerName,
@@ -144,6 +150,8 @@ export async function start() {
   process.stdout.write(`  URL:      http://${config.proxy.host}:${config.proxy.port}/v1\n`);
   process.stdout.write(`  Provider: ${config.provider.name}\n`);
   process.stdout.write(`  Base URL: ${config.provider.baseUrl}\n`);
+  process.stdout.write(`  Memory:   ${config.proxy.memoryMode} · compression ${config.proxy.compressionMode}\n`);
+  process.stdout.write(`  Partition: ${config.spm.userPartition || "(tenant default space)"}\n`);
   process.stdout.write("  Models:   downstream discovery via GET /v1/models; request model is never rewritten\n");
   process.stdout.write("  Logs:     request and response bodies disabled\n\nPress Ctrl+C to stop.\n");
   const close = () => server.close(() => process.exit(0));
@@ -214,10 +222,54 @@ export async function main(args = []) {
   if (command === "doctor") {
     logo();
     const config = await loadConfig();
-    process.stdout.write(`${blue("PASS")} configuration schema\n`);
-    process.stdout.write(`${blue("PASS")} loopback-only listener ${config.proxy.host}:${config.proxy.port}\n`);
-    process.stdout.write(`${blue("PASS")} provider protocol ${config.provider.apiStyle}\n`);
-    process.stdout.write(`${blue("PASS")} model ownership remains downstream\n`);
+    let failures = 0;
+    const pass = (label) => process.stdout.write(`${green("PASS")} ${label}\n`);
+    const warn = (label) => process.stdout.write(`${yellow("WARN")} ${label}\n`);
+    const fail = (label, hint) => {
+      failures += 1;
+      process.stdout.write(`${red("FAIL")} ${label}\n`);
+      if (hint) process.stdout.write(`     \u2192 ${hint}\n`);
+    };
+    pass("configuration schema");
+    pass(`loopback-only listener ${config.proxy.host}:${config.proxy.port}`);
+    pass(`provider protocol ${config.provider.apiStyle}`);
+    pass("model ownership remains downstream");
+    const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
+    if (nodeMajor > 22 || (nodeMajor === 22 && nodeMinor >= 15)) {
+      pass(`node.js ${process.versions.node}`);
+    } else {
+      fail(`node.js ${process.versions.node}`, "Local Proxy requires node.js >=22.15");
+    }
+    const probe = createProbeServer();
+    try {
+      await listenGateway(probe, config.proxy);
+      await new Promise((resolve) => probe.close(resolve));
+      pass(`port ${config.proxy.port} is available`);
+    } catch {
+      fail(`port ${config.proxy.host}:${config.proxy.port} is busy`, "stop the process using it, or pick another port in setup");
+    }
+    if (config.spm.userPartition) {
+      pass(`end-user partition "${config.spm.userPartition}" format`);
+      warn("partition calls require the memory:partition scope on the SPM key");
+    }
+    // Live check: a config-only validation cannot prove the SPM key is
+    // accepted (scopes, revocation, environment) — this is the gap behind
+    // "doctor passes but the live request fails".
+    try {
+      const client = new HostedMemoryClient({
+        baseUrl: config.spm.baseUrl,
+        apiKey: config.spm.apiKey,
+        userPartition: config.spm.userPartition,
+      });
+      await client.status([]);
+      pass(`SPM API reachable at ${config.spm.baseUrl}; key accepted`);
+    } catch (error) {
+      fail(
+        `SPM live check failed: ${error.message}`,
+        "verify the SPM key is not revoked, belongs to this environment, and carries memory:read (plus memory:partition when a partition is configured)",
+      );
+    }
+    if (failures > 0) throw new Error(`doctor found ${failures} problem(s)`);
     return;
   }
   if (command === "print-config") {

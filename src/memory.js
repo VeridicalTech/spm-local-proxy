@@ -9,11 +9,29 @@ export function memorySourceIds(sourceId, text) {
 }
 
 export class HostedMemoryClient {
-  constructor({ baseUrl, apiKey, fetchImpl = globalThis.fetch, timeoutMs = 30_000 }) {
+  constructor({ baseUrl, apiKey, userPartition = "", fetchImpl = globalThis.fetch, timeoutMs = 30_000 }) {
     this.baseUrl = baseUrl.replace(/\/$/, "");
     this.apiKey = apiKey;
+    this.userPartition = userPartition;
     this.fetchImpl = fetchImpl;
     this.timeoutMs = timeoutMs;
+  }
+
+  // A per-request partition override shares the transport but never mutates
+  // the configured client: cross-partition memory mixing is a data-integrity
+  // failure, so the scoped client is always a separate object.
+  withPartition(userPartition) {
+    return new HostedMemoryClient({
+      baseUrl: this.baseUrl,
+      apiKey: this.apiKey,
+      userPartition,
+      fetchImpl: this.fetchImpl,
+      timeoutMs: this.timeoutMs,
+    });
+  }
+
+  partitionFields() {
+    return this.userPartition ? { user_partition: this.userPartition } : {};
   }
 
   async request(path, body) {
@@ -36,6 +54,7 @@ export class HostedMemoryClient {
       query: query.slice(0, 2000),
       top_k: 6,
       context_tokens: Math.max(1, Math.min(contextTokens, 1_000_000)),
+      ...this.partitionFields(),
     });
     if (response.status === 424) {
       return { text: "", status: "empty", gateReason: "upstream_dependency", evidenceRefs: [] };
@@ -87,6 +106,7 @@ export class HostedMemoryClient {
         source_id: id,
         source_kind: sourceKind,
         role_spans: chunkSpans,
+        ...this.partitionFields(),
       });
       if (!response.ok) throw new Error(`SPM ingest returned HTTP ${response.status}`);
     }
@@ -139,7 +159,7 @@ export class HostedMemoryClient {
   // extraction-ready. Elision must only stub outputs the memory plane can
   // actually serve back.
   async status(sourceIds) {
-    const result = await this.mcpCall("status", { source_ids: sourceIds });
+    const result = await this.mcpCall("status", { source_ids: sourceIds, ...this.partitionFields() });
     let payload = result && result.result && result.result.structuredContent;
     if (!payload) {
       const content = result && result.result && result.result.content;

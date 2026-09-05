@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { zstdDecompressSync } from "node:zlib";
 
 import { HostedMemoryClient, memorySourceId, memorySourceIds } from "./memory.js";
+import { USER_PARTITION_PATTERN } from "./config.js";
 import { applyElision, elisionCandidates } from "./elision.js";
 import {
   ProjectionError,
@@ -499,7 +500,11 @@ async function handleModelPost(request, response, config, memory, providerReques
 
 export function createGateway({
   config,
-  memory = new HostedMemoryClient({ baseUrl: config.spm.baseUrl, apiKey: config.spm.apiKey }),
+  memory = new HostedMemoryClient({
+    baseUrl: config.spm.baseUrl,
+    apiKey: config.spm.apiKey,
+    userPartition: config.spm.userPartition || "",
+  }),
   providerRequest = requestProvider,
 } = {}) {
   return createServer(async (request, response) => {
@@ -508,6 +513,21 @@ export function createGateway({
       const host = requestHost(request);
       if (!LOOPBACK.has(host)) throw Object.assign(new Error("Local Proxy Host is forbidden"), { code: "spm_local_host_forbidden", statusCode: 403 });
       if (request.headers.origin) throw Object.assign(new Error("Browser-origin requests are forbidden"), { code: "spm_local_browser_forbidden", statusCode: 403 });
+      // Optional per-request end-user partition. An invalid value fails the
+      // request closed: silently falling back to the configured partition
+      // would mix one user's memory into another user's space.
+      let requestMemory = memory;
+      const partitionHeader = request.headers["x-spm-user-partition"];
+      if (typeof partitionHeader === "string" && partitionHeader.trim()) {
+        const partition = partitionHeader.trim();
+        if (!USER_PARTITION_PATTERN.test(partition)) {
+          throw Object.assign(
+            new Error("x-spm-user-partition must match ^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$"),
+            { code: "spm_invalid_user_partition", statusCode: 400 },
+          );
+        }
+        requestMemory = memory.withPartition(partition);
+      }
       const local = new URL(request.url, "http://localhost");
       if (request.method === "GET" && ["/health", "/livez"].includes(local.pathname)) {
         sendJson(response, 200, local.pathname === "/livez" ? { status: "ok" } : {
@@ -533,7 +553,7 @@ export function createGateway({
       if (config.provider.apiStyle !== expected) {
         throw Object.assign(new Error("Request protocol is incompatible with the configured provider"), { code: "spm_provider_route_invalid", statusCode: 422 });
       }
-      await handleModelPost(request, response, config, memory, providerRequest, protocol, target[1]);
+      await handleModelPost(request, response, config, requestMemory, providerRequest, protocol, target[1]);
     } catch (error) {
       if (response.headersSent) {
         response.destroy();

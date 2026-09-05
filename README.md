@@ -145,3 +145,26 @@ Configuration (all optional):
 
 Elision is best-effort: any readiness-check or capture failure leaves the
 request body untouched.
+
+## End-user partitions and live doctor in 0.1.3
+
+Version `0.1.3` adds tenant-internal end-user partitions and a live `doctor`.
+
+Partitions let one SPM key serve many end users with isolated memory spaces
+(the key needs the `memory:partition` scope):
+
+- `spm.userPartition` in the configuration (the setup wizard asks for it)
+  sets the default partition for every memory call;
+- `SPM_USER_PARTITION` overrides it without editing the file;
+- the per-request header `x-spm-user-partition` overrides it for a single
+  request, so one Local Proxy can serve many downstream users.
+
+Partition values must match `^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$` — use a
+stable opaque id (for example your internal user UUID), not a secret or a
+display name. An invalid header value fails the request closed with
+`400 spm_invalid_user_partition` rather than silently mixing memory spaces.
+
+`spm doctor` now also verifies the node.js version, that the configured port
+is free, and — live — that the SPM API is reachable and accepts the key,
+closing the "doctor passes but the live request fails" gap. `spm start`
+prints the active memory mode and partition at launch.

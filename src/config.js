@@ -5,6 +5,22 @@ import { dirname, join } from "node:path";
 
 export const CONFIG_VERSION = 1;
 const LOOPBACK = new Set(["127.0.0.1", "::1", "localhost"]);
+// Mirrors the hosted data-plane contract (tenant principal validation):
+// 1-128 chars, leading alphanumeric, then alphanumerics plus . _ : @ -
+export const USER_PARTITION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/;
+
+export function validateUserPartition(value, name = "spm.userPartition") {
+  if (value === undefined || value === null) return "";
+  if (typeof value !== "string") throw new Error(`${name} must be a string`);
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  if (!USER_PARTITION_PATTERN.test(trimmed)) {
+    throw new Error(
+      `${name} must match ^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$ (use a stable opaque id, not a secret or display name)`,
+    );
+  }
+  return trimmed;
+}
 
 export function configPath(env = process.env) {
   const root = env.SPM_CONFIG_HOME
@@ -49,6 +65,7 @@ export function validateConfig(input) {
   }
   const providerKey = requireString(provider.apiKey, "provider.apiKey");
   const spmKey = requireString(spm.apiKey, "spm.apiKey");
+  const userPartition = validateUserPartition(spm.userPartition);
   const localToken = requireString(proxy.localToken, "proxy.localToken");
   if (localToken.length < 16) throw new Error("proxy.localToken must contain at least 16 characters");
   if (localToken === providerKey || localToken === spmKey) {
@@ -81,6 +98,7 @@ export function validateConfig(input) {
     spm: {
       apiKey: spmKey,
       baseUrl: httpsUrl(spm.baseUrl || "https://api.spmos.ai", "spm.baseUrl"),
+      userPartition,
     },
     provider: {
       id: requireString(provider.id || "custom", "provider.id"),
@@ -126,6 +144,7 @@ export async function loadConfig(path = configPath(), env = process.env) {
   const parsed = JSON.parse(await readFile(path, "utf8"));
   const overridden = structuredClone(parsed);
   if (env.SPM_API_KEY) overridden.spm.apiKey = env.SPM_API_KEY;
+  if (env.SPM_USER_PARTITION) overridden.spm.userPartition = env.SPM_USER_PARTITION;
   if (env.SPM_LOCAL_PROVIDER_API_KEY) overridden.provider.apiKey = env.SPM_LOCAL_PROVIDER_API_KEY;
   if (env.SPM_LOCAL_PROXY_TOKEN) overridden.proxy.localToken = env.SPM_LOCAL_PROXY_TOKEN;
   return validateConfig(overridden);

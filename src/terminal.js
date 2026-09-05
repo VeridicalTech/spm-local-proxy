@@ -3,6 +3,9 @@ import { createInterface } from "node:readline/promises";
 const BLUE = "\u001b[38;2;65;145;255m";
 const DIM = "\u001b[2m";
 const RESET = "\u001b[0m";
+const RED = "\u001b[31m";
+const YELLOW = "\u001b[33m";
+const GREEN = "\u001b[32m";
 
 export const SPM_ART = String.raw`
  ███████╗██████╗ ███╗   ███╗
@@ -18,6 +21,18 @@ export function logo(output = process.stdout) {
 
 export function blue(text) {
   return `${BLUE}${text}${RESET}`;
+}
+
+export function red(text) {
+  return `${RED}${text}${RESET}`;
+}
+
+export function yellow(text) {
+  return `${YELLOW}${text}${RESET}`;
+}
+
+export function green(text) {
+  return `${GREEN}${text}${RESET}`;
 }
 
 export async function promptLine(question, {
