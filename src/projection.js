@@ -178,6 +178,11 @@ function contextItem(protocol, text) {
     : { role: "user", content: labeled };
 }
 
+function hasToolResultBlock(item) {
+  return Array.isArray(item?.content)
+    && item.content.some((block) => block && typeof block === "object" && block.type === "tool_result");
+}
+
 export function patchedBody(projection, { removedUnits = [], untrustedContext = "" } = {}) {
   const result = clone(projection.body);
   const collection = result[projection.field];
@@ -196,6 +201,13 @@ export function patchedBody(projection, { removedUnits = [], untrustedContext = 
     for (let index = kept.length - 1; index >= 0; index -= 1) {
       if (kept[index]?.role === "user") {
         insertAt = index;
+        // Anthropic pairing (A10): a user message carrying tool_result blocks
+        // answers the immediately preceding assistant tool_use. Injecting the
+        // context item BEFORE it would split the tool_use->tool_result pair,
+        // which the Messages API rejects; inject after that message instead.
+        if (projection.protocol === "messages" && hasToolResultBlock(kept[index])) {
+          insertAt = index + 1;
+        }
         break;
       }
     }
@@ -205,9 +217,59 @@ export function patchedBody(projection, { removedUnits = [], untrustedContext = 
   return result;
 }
 
+// Segmented heuristic (A5): a bare utf8-bytes/4 estimate undercounts CJK text
+// by ~25% (3 bytes per ideograph but roughly 1 token per ideograph), which
+// skews budgets and token metrics for Chinese/Japanese/Korean traffic. CJK
+// code points bill at 1 token each; every other byte bills at 4 bytes/token.
+const CJK_RANGES = [
+  [0x3000, 0x30ff], // CJK punctuation + kana
+  [0x3400, 0x4dbf], // CJK Extension A
+  [0x4e00, 0x9fff], // CJK Unified Ideographs
+  [0xf900, 0xfaff], // CJK Compatibility Ideographs
+  [0x20000, 0x2a6df], // CJK Extension B
+  [0x2f800, 0x2fa1f], // CJK Compatibility Ideographs Supplement
+];
+
+function isCjkCodePoint(codePoint) {
+  return CJK_RANGES.some(([start, end]) => codePoint >= start && codePoint <= end);
+}
+
+// Token cost of one code point under the segmented heuristic; shared by
+// estimateTokens and truncateTokens so both agree on the unit.
+function codePointTokenCost(codePoint) {
+  // Every listed CJK range is 3 utf8 bytes in the BMP and 4 above it.
+  return isCjkCodePoint(codePoint) ? 1 : (codePoint > 0xffff ? 1 : codePoint > 0x7ff ? 0.75 : codePoint > 0x7f ? 0.5 : 0.25);
+}
+
 export function estimateTokens(value) {
   const text = typeof value === "string" ? value : JSON.stringify(value);
-  return text ? Math.max(1, Math.ceil(Buffer.byteLength(text, "utf8") / 4)) : 0;
+  if (!text) return 0;
+  let cjkCount = 0;
+  let cjkBytes = 0;
+  for (const char of text) {
+    const codePoint = char.codePointAt(0);
+    if (isCjkCodePoint(codePoint)) {
+      cjkCount += 1;
+      cjkBytes += codePoint > 0xffff ? 4 : 3;
+    }
+  }
+  const otherBytes = Buffer.byteLength(text, "utf8") - cjkBytes;
+  return Math.max(1, Math.ceil(cjkCount + otherBytes / 4));
+}
+
+// Longest prefix whose estimated token cost fits maxTokens. The old byte-slice
+// truncation disagreed with the segmented estimator for CJK text (keeping up
+// to ~4/3x the budget); this walks code points with the same cost model.
+export function truncateTokens(text, maxTokens) {
+  let tokens = 0;
+  let end = 0;
+  for (const char of text) {
+    const cost = codePointTokenCost(char.codePointAt(0));
+    if (tokens + cost > maxTokens) break;
+    tokens += cost;
+    end += char.length;
+  }
+  return text.slice(0, end);
 }
 
 export function compressProjection(projection, {

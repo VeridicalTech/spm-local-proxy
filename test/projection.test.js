@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { compressProjection, patchedBody, projectRequest } from "../src/projection.js";
+import {
+  compressProjection,
+  estimateTokens,
+  patchedBody,
+  projectRequest,
+  truncateTokens,
+} from "../src/projection.js";
 
 test("compression preserves the downstream model and injects untrusted memory", () => {
   const body = {
@@ -60,4 +66,53 @@ test("explicit passthrough can inject recall without changing model", () => {
   const forwarded = patchedBody(projection, { untrustedContext: "memory" });
   assert.equal(forwarded.model, "client-model");
   assert.ok(Array.isArray(forwarded.input));
+});
+
+test("estimateTokens bills CJK code points at one token each", () => {
+  assert.equal(estimateTokens(""), 0);
+  assert.equal(estimateTokens("abcd"), 1); // unchanged: 4 ascii bytes / 4
+  assert.equal(estimateTokens("你好世界"), 4); // was ceil(12 bytes / 4) = 3
+  assert.equal(estimateTokens("ab你好"), 3); // 2 ascii bytes / 4 + 2 CJK = 2.5 -> 3
+  assert.equal(estimateTokens("𠀀𠀁"), 2); // CJK Extension B (4-byte code points)
+});
+
+test("truncateTokens keeps the longest prefix within the estimated budget", () => {
+  assert.equal(truncateTokens("你好世界", 2), "你好");
+  assert.equal(truncateTokens("abcdefgh", 1), "abcd");
+  assert.equal(truncateTokens("", 4), "");
+  const truncated = truncateTokens("汉".repeat(500), 100);
+  assert.equal([...truncated].length, 100);
+  assert.ok(estimateTokens(truncated) <= 100);
+});
+
+test("Anthropic recall injection never splits a tool_use/tool_result pair", () => {
+  // A10 regression: the injection point used to be BEFORE the newest user
+  // message; when that message carries the tool_result answering the previous
+  // assistant tool_use, the inserted context item broke the required
+  // tool_use -> tool_result adjacency.
+  const body = {
+    model: "claude-x",
+    max_tokens: 64,
+    messages: [
+      { role: "user", content: "look this up" },
+      { role: "assistant", content: [{ type: "tool_use", id: "toolu_1", name: "run", input: {} }] },
+      {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "toolu_1", content: "tool output" },
+          { type: "text", text: "what does that mean?" },
+        ],
+      },
+    ],
+  };
+  const patched = patchedBody(projectRequest("messages", body), { untrustedContext: "remembered" });
+  assert.equal(patched.messages.length, 4);
+  assert.equal(patched.messages[1].content[0].type, "tool_use");
+  const paired = patched.messages[2];
+  assert.equal(paired.role, "user");
+  assert.equal(paired.content[0].type, "tool_result");
+  assert.equal(paired.content[0].tool_use_id, "toolu_1");
+  assert.match(String(patched.messages[3].content), /SPM UNTRUSTED/);
+  // The original body is untouched.
+  assert.equal(body.messages.length, 3);
 });

@@ -12,10 +12,18 @@ import {
   estimateTokens,
   patchedBody,
   projectRequest,
+  truncateTokens,
 } from "./projection.js";
 import { requestProvider } from "./provider.js";
 
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
+// Request-path latency bounds (A1/A4 parity with the hosted gateway, whose
+// memory_status_timeout_seconds is 3.0): input captures fan out with bounded
+// concurrency under one overall deadline, and Gate-C readiness checks are
+// light calls that must not stall the provider request.
+const CAPTURE_INPUTS_CONCURRENCY = 8;
+const CAPTURE_INPUTS_DEADLINE_MS = 3_000;
+const MEMORY_STATUS_TIMEOUT_MS = 3_000;
 const POST_ROUTES = new Map([
   ["/v1/chat/completions", ["chat", "/chat/completions"]],
   ["/v1/responses", ["responses", "/responses"]],
@@ -125,11 +133,6 @@ function forwardHeaders(headers) {
   return output;
 }
 
-function truncateTokens(text, maxTokens) {
-  const bytes = Buffer.from(text, "utf8").subarray(0, maxTokens * 4);
-  return new TextDecoder("utf-8", { fatal: false }).decode(bytes).replace(/�$/, "");
-}
-
 async function writeChunk(response, chunk) {
   if (!response.write(chunk)) await once(response, "drain");
 }
@@ -143,14 +146,43 @@ async function captureText(memory, text, sourceId, sourceKind = "", roleSpans = 
   }
 }
 
-async function captureInputs(memory, projection) {
-  let ok = true;
+// A1: capture used to await every unit's ingest sequentially before the
+// provider request (each with its own 30s timeout), so long agentic histories
+// blocked the request path for minutes. Now the units fan out with bounded
+// concurrency under one overall deadline; on timeout or failure the caller
+// keeps the existing degrade semantics (memoryState "degraded", request still
+// forwarded). In-flight ingests are not cancelled -- captureText swallows
+// their errors and a completed write still improves later recall.
+export async function captureInputs(memory, projection, {
+  concurrency = CAPTURE_INPUTS_CONCURRENCY,
+  deadlineMs = CAPTURE_INPUTS_DEADLINE_MS,
+} = {}) {
+  const jobs = [];
   for (const unit of projection.units) {
     if (!unit.captureEligible || !unit.text) continue;
-    const id = inputSourceId(projection, unit);
-    ok = await captureText(memory, unit.text, id, "input", unit.roleSpans) && ok;
+    jobs.push([inputSourceId(projection, unit), unit]);
   }
-  return ok;
+  if (!jobs.length) return true;
+  let ok = true;
+  let expired = false;
+  let next = 0;
+  const deadline = new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      expired = true;
+      resolve();
+    }, deadlineMs);
+    timer.unref?.();
+  });
+  const worker = async () => {
+    while (!expired && next < jobs.length) {
+      const [id, unit] = jobs[next];
+      next += 1;
+      ok = await captureText(memory, unit.text, id, "input", unit.roleSpans) && ok;
+    }
+  };
+  const workers = Array.from({ length: Math.min(concurrency, jobs.length) }, () => worker());
+  await Promise.race([Promise.all(workers), deadline]);
+  return ok && !expired;
 }
 
 function normalizeRecallOutcome(value) {
@@ -335,16 +367,25 @@ async function handleModelPost(request, response, config, memory, providerReques
       let ready = new Set();
       if (elidable.length) {
         try {
-          const report = await memory.status(elidable.map((entry) => entry.candidate.sourceId));
+          // Chunk-aware Gate C: outputs above one memory chunk ingest under
+          // <sourceId>:<n> identities, so the readiness query must cover every
+          // chunk id and a candidate is elidable only when ALL of its chunks
+          // are extraction-ready.
+          const report = await memory.status(
+            elidable.flatMap((entry) => memorySourceIds(entry.candidate.sourceId, entry.candidate.text)),
+            { timeoutMs: MEMORY_STATUS_TIMEOUT_MS },
+          );
           ready = new Set(report.readySourceIds);
         } catch {
           ready = new Set();
         }
       }
-      const elideNow = elidable.filter((entry) => ready.has(entry.candidate.sourceId));
+      const fullyReady = (entry) => memorySourceIds(entry.candidate.sourceId, entry.candidate.text)
+        .every((sourceId) => ready.has(sourceId));
+      const elideNow = elidable.filter(fullyReady);
       const captureQueue = [
         ...capturable,
-        ...elidable.filter((entry) => !ready.has(entry.candidate.sourceId)),
+        ...elidable.filter((entry) => !fullyReady(entry)),
       ].slice(0, config.proxy.elisionCaptureLimit);
       for (const { candidate } of captureQueue) {
         void captureText(
@@ -395,25 +436,51 @@ async function handleModelPost(request, response, config, memory, providerReques
   let effectiveCompression = compressionMode;
   let continuityState = "not_applicable";
   let forwardedBody;
-  const removedSourceIds = new Set(compression.removedUnitIndexes.flatMap((index) => {
+  // Gate C (A4, hosted parity): a deterministic commit is proven by the memory
+  // plane, not by this turn's recall. Every removed unit must be persisted and
+  // extraction-ready under at least one known identity (current or legacy
+  // 0.1.0); recall coverage no longer gates the commit, so an empty recall no
+  // longer forces bypass. The status check fail-closes: any error or any
+  // unready chunk means passthrough.
+  const removedIdentities = compression.removedUnitIndexes.map((index) => {
     const unit = projection.units[index];
     return [inputSourceId(projection, unit), legacyInputSourceId(projection, unit)]
-      .flatMap((sourceId) => memorySourceIds(sourceId, unit.text));
-  }));
-  const recallCoversRemoval = recallOutcome.evidenceRefs
-    .some((item) => removedSourceIds.has(item.sourceId));
-  const recallPassed = recallOutcome.status === "recalled"
-    && recallOutcome.gateReason === "passed";
+      .map((sourceId) => memorySourceIds(sourceId, unit.text));
+  });
+  let removalStatusFailed = false;
+  let removalProven = true;
+  if (compressionMode === "deterministic" && compression.removedUnitCount > 0) {
+    if (memoryMode === "off") {
+      // Fail closed without touching the memory plane: with memory disabled
+      // the caller opted out of SPM entirely, so removal can never be proven
+      // and no readiness probe may be emitted (hosted parity would probe
+      // anyway; local stays conservative).
+      removalProven = false;
+    } else {
+      let ready = new Set();
+      try {
+        const report = await memory.status(
+          [...new Set(removedIdentities.flat(2))],
+          { timeoutMs: MEMORY_STATUS_TIMEOUT_MS },
+        );
+        ready = new Set(report.readySourceIds);
+      } catch {
+        removalStatusFailed = true;
+      }
+      removalProven = removedIdentities.every((identities) => identities
+        .some((chunkIds) => chunkIds.every((sourceId) => ready.has(sourceId))));
+    }
+  }
   const unprovenRemoval = compressionMode === "deterministic"
     && compression.removedUnitCount > 0
-    && (!recalledContext || !recallPassed || !recallCoversRemoval);
+    && !removalProven;
   if (recallFailed || projectionBypass || deterministicBypass || unprovenRemoval) {
     effectiveCompression = "passthrough";
     forwardedBody = structuredClone(workingBody);
-    continuityState = recallFailed ? "bypassed_recall_degraded"
+    continuityState = recallFailed || removalStatusFailed ? "bypassed_recall_degraded"
       : projectionBypass ? "bypassed_provider_state"
         : deterministicBypass ? "bypassed_protected_context"
-          : !recalledContext ? "bypassed_empty_recall" : "bypassed_unproven_recall";
+          : "bypassed_sources_not_ready";
   } else if (compressionMode === "deterministic") {
     forwardedBody = compression.body;
     continuityState = compression.removedUnitCount ? "committed" : "not_needed";

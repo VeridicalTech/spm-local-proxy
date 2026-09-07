@@ -12,6 +12,7 @@ import {
   elisionStub,
   toolOutputSourceId,
 } from "../src/elision.js";
+import { memorySourceIds } from "../src/memory.js";
 
 const SCOPE = "local:test";
 const LONG = "y".repeat(400);
@@ -48,6 +49,15 @@ test("chat: small and oversized outputs skipped", () => {
   big.messages[2].content = "z".repeat(MAX_OUTPUT_CHARS + 1);
   const [elidable, capturable] = elisionCandidates("chat", big, { scope: SCOPE, keepRounds: 4 });
   assert.equal(elidable.length + capturable.length, 5);
+});
+
+test("chat: outputs up to 48k chars (4 memory chunks) are candidates", () => {
+  // The old 12k ceiling excluded exactly the largest token holders.
+  const body = chatBody(6);
+  body.messages[2].content = "z".repeat(25_000);
+  const [elidable] = elisionCandidates("chat", body, { scope: SCOPE, keepRounds: 4 });
+  assert.equal(elidable.length, 2);
+  assert.ok(elidable.some(({ candidate }) => candidate.text.length === 25_000));
 });
 
 test("responses: function_call_output split by rounds", () => {
@@ -359,4 +369,41 @@ test("gateway: anthropic tool_result elided with pairing preserved upstream", as
   const elidedBlocks = toolResults.filter((block) => typeof block.content === "string" && block.content.includes("tool output elided"));
   assert.equal(elidedBlocks.length, 2);
   assert.ok(elidedBlocks.every((block) => typeof block.tool_use_id === "string"));
+});
+
+test("gateway: multi-chunk tool output elides only when every chunk id is ready", async (t) => {
+  const body = chatBody(6);
+  body.messages[2].content = "z".repeat(25_000);
+  body.messages.push({ role: "user", content: "continue" });
+  const scope = "local:chat";
+  const [elidable] = elisionCandidates("chat", body, { scope, keepRounds: 4 });
+  const big = elidable.find(({ candidate }) => candidate.text.length === 25_000);
+  const other = elidable.find(({ candidate }) => candidate.text.length !== 25_000);
+  const bigChunks = memorySourceIds(big.candidate.sourceId, big.candidate.text);
+  assert.equal(bigChunks.length, 3);
+
+  // Partial readiness: the big output is NOT elided even though most chunk
+  // ids are ready; the fully ready small output still elides.
+  const partial = new ElisionMemory([other.candidate.sourceId, bigChunks[0], bigChunks[1]]);
+  const partialProxy = await runningGateway(t, { memory: partial });
+  let response = await fetch(partialProxy.baseUrl + "/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: "Bearer local-token-0123456789", "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("x-spm-elided-items"), "1");
+  // The readiness query covered every chunk id, not just the base source id.
+  assert.ok(bigChunks.every((id) => partial.statusCalls[0].includes(id)));
+
+  // Full readiness: the big output elides too.
+  const full = new ElisionMemory([other.candidate.sourceId, ...bigChunks]);
+  const fullProxy = await runningGateway(t, { memory: full });
+  response = await fetch(fullProxy.baseUrl + "/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: "Bearer local-token-0123456789", "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("x-spm-elided-items"), "2");
 });

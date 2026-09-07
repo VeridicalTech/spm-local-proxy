@@ -112,7 +112,7 @@ export class HostedMemoryClient {
     }
   }
 
-  async mcpCall(toolName, args) {
+  async mcpCall(toolName, args, { timeoutMs = this.timeoutMs } = {}) {
     const headers = {
       authorization: "Bearer " + this.apiKey,
       "content-type": "application/json",
@@ -121,7 +121,7 @@ export class HostedMemoryClient {
     const init = await this.fetchImpl(this.baseUrl + "/mcp", {
       method: "POST",
       redirect: "error",
-      signal: AbortSignal.timeout(this.timeoutMs),
+      signal: AbortSignal.timeout(timeoutMs),
       headers,
       body: JSON.stringify({
         jsonrpc: "2.0",
@@ -138,7 +138,7 @@ export class HostedMemoryClient {
     const response = await this.fetchImpl(this.baseUrl + "/mcp", {
       method: "POST",
       redirect: "error",
-      signal: AbortSignal.timeout(this.timeoutMs),
+      signal: AbortSignal.timeout(timeoutMs),
       headers,
       body: JSON.stringify({
         jsonrpc: "2.0",
@@ -158,8 +158,8 @@ export class HostedMemoryClient {
   // Readiness check (Gate C): which candidate source ids are persisted and
   // extraction-ready. Elision must only stub outputs the memory plane can
   // actually serve back.
-  async status(sourceIds) {
-    const result = await this.mcpCall("status", { source_ids: sourceIds, ...this.partitionFields() });
+  async status(sourceIds, { timeoutMs } = {}) {
+    const result = await this.mcpCall("status", { source_ids: sourceIds, ...this.partitionFields() }, { timeoutMs });
     let payload = result && result.result && result.result.structuredContent;
     if (!payload) {
       const content = result && result.result && result.result.content;

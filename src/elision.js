@@ -10,7 +10,12 @@ import { memorySourceId } from "./memory.js";
 // can always retrieve the original through memory recall by source id.
 
 export const MIN_OUTPUT_CHARS = 200;
-export const MAX_OUTPUT_CHARS = 12_000;
+// 48k chars = 4 memory chunks (MEMORY_CHUNK_CODE_POINTS = 12_000 code points;
+// BMP text has one code point per UTF-16 char). The old 12k ceiling excluded
+// exactly the largest token holders from elision; chunked ingest in memory.js
+// already covers the larger payloads, and the gateway Gate-C readiness check
+// requires every chunk id to be ready before eliding.
+export const MAX_OUTPUT_CHARS = 48_000;
 
 export function elisionStub(sourceId, tokens) {
   return "[SPM: tool output elided — " + tokens + " tokens retrievable via memory recall "

@@ -4,8 +4,9 @@ import test from "node:test";
 import { zstdCompressSync } from "node:zlib";
 
 import { validateConfig } from "../src/config.js";
-import { createGateway, listenGateway } from "../src/gateway.js";
-import { HostedMemoryClient, memorySourceId } from "../src/memory.js";
+import { captureInputs, createGateway, listenGateway } from "../src/gateway.js";
+import { HostedMemoryClient, memorySourceId, memorySourceIds } from "../src/memory.js";
+import { projectRequest } from "../src/projection.js";
 
 function config(overrides = {}) {
   const base = {
@@ -42,7 +43,10 @@ class Memory {
   constructor(evidenceSourceId = "") {
     this.recallCalls = [];
     this.ingests = [];
+    this.statusCalls = [];
     this.failRecall = false;
+    this.failStatus = false;
+    this.readySourceIds = new Set();
     this.evidenceSourceId = evidenceSourceId;
   }
 
@@ -59,6 +63,12 @@ class Memory {
 
   async ingest(args) {
     this.ingests.push(args);
+  }
+
+  async status(sourceIds) {
+    this.statusCalls.push(sourceIds);
+    if (this.failStatus) throw new Error("status unavailable");
+    return { readySourceIds: sourceIds.filter((id) => this.readySourceIds.has(id)) };
   }
 }
 
@@ -127,8 +137,10 @@ test("Chat compression preserves the harness-selected model and unknown fields",
     "input",
     JSON.stringify({ roles: ["user", "assistant"], text: `${oldQuestion}\n${oldAnswer}` }),
   );
+  const memory = new Memory(oldSource);
+  memory.readySourceIds = new Set([oldSource]);
   const proxy = await running(t, {
-    memory: new Memory(oldSource),
+    memory,
     config: config({ proxy: { inputBudgetTokens: 250 } }),
   });
   const body = {
@@ -162,7 +174,7 @@ test("Chat compression preserves the harness-selected model and unknown fields",
   assert.match(responseBytes.toString(), /"unknown":\{"preserved":true\}/);
 });
 
-test("chunk evidence can authorize removal of a source longer than 12k code points", async (t) => {
+test("chunk readiness can authorize removal of a source longer than 12k code points", async (t) => {
   const oldQuestion = `${"old".repeat(4_100)}😀`;
   const oldAnswer = "long source answer";
   const oldSource = memorySourceId(
@@ -170,8 +182,13 @@ test("chunk evidence can authorize removal of a source longer than 12k code poin
     "input",
     JSON.stringify({ roles: ["user", "assistant"], text: `${oldQuestion}\n${oldAnswer}` }),
   );
+  const unitText = `${oldQuestion}\n${oldAnswer}`;
+  const chunkIds = memorySourceIds(oldSource, unitText);
+  assert.equal(chunkIds.length, 2);
+  const memory = new Memory();
+  memory.readySourceIds = new Set(chunkIds);
   const proxy = await running(t, {
-    memory: new Memory(`${oldSource}:0`),
+    memory,
     config: config({ proxy: { inputBudgetTokens: 250 } }),
   });
   const body = {
@@ -206,8 +223,10 @@ test("legacy 0.1.0 input identity can authorize the first upgraded request", asy
     "input",
     `${oldQuestion}\n${oldAnswer}`,
   );
+  const memory = new Memory();
+  memory.readySourceIds = new Set([legacySource]);
   const proxy = await running(t, {
-    memory: new Memory(legacySource),
+    memory,
     config: config({ proxy: { inputBudgetTokens: 250 } }),
   });
   const body = {
@@ -234,7 +253,7 @@ test("legacy 0.1.0 input identity can authorize the first upgraded request", asy
   ));
 });
 
-test("empty or unrelated recall never authorizes local compression", async (t) => {
+test("unready removed sources never authorize local compression", async (t) => {
   const body = {
     model: "client-model",
     messages: [
@@ -248,16 +267,20 @@ test("empty or unrelated recall never authorizes local compression", async (t) =
     ],
   };
   for (const memory of [new Memory(), new Memory("different-source")]) {
-    const proxy = await running(t, { memory });
+    const proxy = await running(t, { memory, config: config({ proxy: { inputBudgetTokens: 250 } }) });
     const response = await fetch(`${proxy.baseUrl}/v1/chat/completions`, {
       method: "POST", headers: { ...auth(), "content-type": "application/json" }, body: JSON.stringify(body),
     });
     assert.deepEqual(proxy.providerRequest.calls[0].body, body);
-    assert.match(response.headers.get("x-spm-continuity-state"), /^bypassed_/);
+    assert.equal(response.headers.get("x-spm-continuity-state"), "bypassed_sources_not_ready");
   }
 });
 
-test("non-passed local recall cannot authorize compression", async (t) => {
+test("deterministic commit needs Gate-C readiness, not a passed recall", async (t) => {
+  // A4 regression: under the old rule an empty or low-trust recall forced
+  // bypass even when every removed source was already extraction-ready, so
+  // deterministic savings converged to zero. Readiness alone now authorizes
+  // the commit.
   const memory = new Memory();
   const body = {
     model: "client-model",
@@ -288,6 +311,7 @@ test("non-passed local recall cannot authorize compression", async (t) => {
       evidenceRefs: [{ sourceId: oldSource, readToken: "invalid" }],
     };
   };
+  memory.readySourceIds = new Set([oldSource]);
   const proxy = await running(t, {
     memory,
     config: config({ proxy: { inputBudgetTokens: 250 } }),
@@ -295,8 +319,101 @@ test("non-passed local recall cannot authorize compression", async (t) => {
   const response = await fetch(`${proxy.baseUrl}/v1/chat/completions`, {
     method: "POST", headers: { ...auth(), "content-type": "application/json" }, body: JSON.stringify(body),
   });
+  assert.equal(response.headers.get("x-spm-continuity-state"), "committed");
+  assert.ok(!proxy.providerRequest.calls[0].body.messages.some(
+    (item) => item.content === body.messages[0].content,
+  ));
+});
+
+test("compression Gate-C status failure fails closed to passthrough", async (t) => {
+  const memory = new Memory();
+  memory.failStatus = true;
+  const proxy = await running(t, {
+    memory,
+    config: config({ proxy: { inputBudgetTokens: 250 } }),
+  });
+  const body = {
+    model: "client-model",
+    messages: [
+      { role: "user", content: "old ".repeat(100) },
+      { role: "assistant", content: "answer ".repeat(100) },
+      { role: "user", content: "middle" },
+      { role: "assistant", content: "middle answer" },
+      { role: "user", content: "recent" },
+      { role: "assistant", content: "recent answer" },
+      { role: "user", content: "latest" },
+    ],
+  };
+  const response = await fetch(`${proxy.baseUrl}/v1/chat/completions`, {
+    method: "POST", headers: { ...auth(), "content-type": "application/json" }, body: JSON.stringify(body),
+  });
   assert.deepEqual(proxy.providerRequest.calls[0].body, body);
-  assert.equal(response.headers.get("x-spm-continuity-state"), "bypassed_empty_recall");
+  assert.equal(response.headers.get("x-spm-continuity-state"), "bypassed_recall_degraded");
+});
+
+test("partially ready multi-chunk removal fails closed", async (t) => {
+  const oldQuestion = `${"old".repeat(4_100)}😀`;
+  const oldAnswer = "long source answer";
+  const oldSource = memorySourceId(
+    "local:chat",
+    "input",
+    JSON.stringify({ roles: ["user", "assistant"], text: `${oldQuestion}\n${oldAnswer}` }),
+  );
+  const chunkIds = memorySourceIds(oldSource, `${oldQuestion}\n${oldAnswer}`);
+  assert.equal(chunkIds.length, 2);
+  const memory = new Memory();
+  // Only the first chunk is extraction-ready; Gate C requires ALL chunks.
+  memory.readySourceIds = new Set([chunkIds[0]]);
+  const proxy = await running(t, {
+    memory,
+    config: config({ proxy: { inputBudgetTokens: 250 } }),
+  });
+  const body = {
+    model: "client-model",
+    messages: [
+      { role: "user", content: oldQuestion },
+      { role: "assistant", content: oldAnswer },
+      { role: "user", content: "middle question" },
+      { role: "assistant", content: "middle answer" },
+      { role: "user", content: "recent question" },
+      { role: "assistant", content: "recent answer" },
+      { role: "user", content: "latest question" },
+    ],
+  };
+  const response = await fetch(`${proxy.baseUrl}/v1/chat/completions`, {
+    method: "POST", headers: { ...auth(), "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  assert.deepEqual(proxy.providerRequest.calls[0].body, body);
+  assert.equal(response.headers.get("x-spm-continuity-state"), "bypassed_sources_not_ready");
+});
+
+test("memory mode off never probes readiness and never commits removal", async (t) => {
+  const memory = new Memory();
+  memory.readySourceIds = new Set(["*"]);
+  const proxy = await running(t, {
+    memory,
+    config: config({ proxy: { inputBudgetTokens: 250, memoryMode: "off" } }),
+  });
+  const body = {
+    model: "client-model",
+    messages: [
+      { role: "user", content: "old ".repeat(100) },
+      { role: "assistant", content: "answer ".repeat(100) },
+      { role: "user", content: "middle" },
+      { role: "assistant", content: "middle answer" },
+      { role: "user", content: "recent" },
+      { role: "assistant", content: "recent answer" },
+      { role: "user", content: "latest" },
+    ],
+  };
+  const response = await fetch(`${proxy.baseUrl}/v1/chat/completions`, {
+    method: "POST", headers: { ...auth(), "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  assert.deepEqual(proxy.providerRequest.calls[0].body, body);
+  assert.match(response.headers.get("x-spm-continuity-state"), /^bypassed_/);
+  assert.equal(memory.statusCalls.length, 0);
+  assert.equal(memory.recallCalls.length, 0);
+  assert.equal(memory.ingests.length, 0);
 });
 
 test("recall failure and provider-managed state both forward the original model body", async (t) => {
@@ -459,4 +576,83 @@ test("hosted memory ingest preserves assistant provenance across chunks", async 
   assert.equal([...requests[0].text].length, 12_000);
   assert.equal(requests[0].text.endsWith("😀"), true);
   assert.deepEqual(requests[1].role_spans, [["assistant", 0, 5]]);
+});
+
+// ---- A1: bounded-concurrency, deadline-bounded input capture ----
+
+function captureProjection(exchanges) {
+  const messages = [];
+  for (let index = 0; index < exchanges; index += 1) {
+    messages.push({ role: "user", content: "question " + index });
+    messages.push({ role: "assistant", content: "answer " + index });
+  }
+  messages.push({ role: "user", content: "latest" });
+  return projectRequest("chat", { model: "m", messages });
+}
+
+test("captureInputs fans out with bounded concurrency instead of serial awaits", async () => {
+  let active = 0;
+  let peak = 0;
+  const ingested = [];
+  const memory = {
+    async ingest(args) {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      active -= 1;
+      ingested.push(args);
+    },
+  };
+  const started = Date.now();
+  const ok = await captureInputs(memory, captureProjection(12), { deadlineMs: 5_000 });
+  const elapsed = Date.now() - started;
+  assert.equal(ok, true);
+  assert.equal(ingested.length, 12);
+  assert.ok(peak > 1, "captures must actually overlap");
+  assert.ok(peak <= 8, "concurrency is capped at 8");
+  assert.ok(elapsed < 12 * 25, "must not serialize one ingest after another");
+});
+
+test("captureInputs degrades at the overall deadline instead of blocking the request", async () => {
+  const memory = {
+    // Never resolves: the deadline, not the ingest, must bound the wait.
+    async ingest() { await new Promise(() => {}); },
+  };
+  const started = Date.now();
+  const ok = await captureInputs(memory, captureProjection(4), { deadlineMs: 50 });
+  assert.equal(ok, false);
+  assert.ok(Date.now() - started < 1_000);
+});
+
+test("captureInputs reports capture failure without throwing", async () => {
+  const memory = { async ingest() { throw new Error("memory down"); } };
+  assert.equal(await captureInputs(memory, captureProjection(2), { deadlineMs: 1_000 }), false);
+});
+
+test("CJK recall text is truncated by the segmented estimator, not raw bytes", async (t) => {
+  // A5 regression: byte-sliced truncation kept ~4/3x the budget for CJK
+  // recalls (3 utf8 bytes per ideograph at ~1 token each).
+  const memory = new Memory();
+  memory.recall = async (args) => {
+    memory.recallCalls.push(args);
+    return {
+      text: "汉".repeat(2_000),
+      status: "recalled",
+      gateReason: "passed",
+      evidenceRefs: [],
+    };
+  };
+  const proxy = await running(t, {
+    memory,
+    config: config({ proxy: { compressionMode: "passthrough", maxRecalledTokens: 100 } }),
+  });
+  const response = await fetch(`${proxy.baseUrl}/v1/chat/completions`, {
+    method: "POST",
+    headers: { ...auth(), "content-type": "application/json" },
+    body: JSON.stringify({ model: "client-model", messages: [{ role: "user", content: "latest" }] }),
+  });
+  assert.equal(response.status, 200);
+  const recalled = Number(response.headers.get("x-spm-recalled-tokens"));
+  assert.ok(recalled > 0);
+  assert.ok(recalled <= 100, `recalled ${recalled} exceeds maxRecalledTokens=100`);
 });
