@@ -148,7 +148,7 @@ async function captureInputs(memory, projection) {
   for (const unit of projection.units) {
     if (!unit.captureEligible || !unit.text) continue;
     const id = inputSourceId(projection, unit);
-    ok = await captureText(memory, unit.text, id, "input", unit.roleSpans) && ok;
+    ok = await captureText(memory, unit.text, id, INPUT_SOURCE_KIND, unit.roleSpans) && ok;
   }
   return ok;
 }
@@ -168,7 +168,22 @@ function normalizeRecallOutcome(value) {
   };
 }
 
+// The gateway names captures `user` / `assistant` / `mixed` since 2026-10-24.
+// A kind of `input` marks the row as an unattributed legacy capture, which the
+// server refuses to accept as the only support for a supported verdict — so a
+// proxy capture written as `input` could never answer on its own.
+const INPUT_SOURCE_KIND = "user";
+
 function inputSourceId(projection, unit) {
+  return memorySourceId(
+    `local:${projection.protocol}`,
+    INPUT_SOURCE_KIND,
+    JSON.stringify({ roles: unit.sourceRoles, text: unit.text }),
+  );
+}
+
+// 0.1.1-0.1.4 wrote the same envelope under the legacy `input` kind.
+function previousInputSourceId(projection, unit) {
   return memorySourceId(
     `local:${projection.protocol}`,
     "input",
@@ -176,6 +191,7 @@ function inputSourceId(projection, unit) {
   );
 }
 
+// 0.1.0 wrote the bare text under `input`, with no role envelope.
 function legacyInputSourceId(projection, unit) {
   return memorySourceId(`local:${projection.protocol}`, "input", unit.text);
 }
@@ -397,7 +413,11 @@ async function handleModelPost(request, response, config, memory, providerReques
   let forwardedBody;
   const removedSourceIds = new Set(compression.removedUnitIndexes.flatMap((index) => {
     const unit = projection.units[index];
-    return [inputSourceId(projection, unit), legacyInputSourceId(projection, unit)]
+    return [
+      inputSourceId(projection, unit),
+      previousInputSourceId(projection, unit),
+      legacyInputSourceId(projection, unit),
+    ]
       .flatMap((sourceId) => memorySourceIds(sourceId, unit.text));
   }));
   const recallCoversRemoval = recallOutcome.evidenceRefs

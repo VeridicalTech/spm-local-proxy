@@ -51,3 +51,39 @@ test("a passed gate with no evidence is not an error", async () => {
   const outcome = await client.recall({ query: "q", contextTokens: 10 });
   assert.deepEqual([outcome.status, outcome.gateReason], ["empty", "no_candidate"]);
 });
+
+test("a rate-limited recall is retried once", async () => {
+  let calls = 0;
+  const client = new HostedMemoryClient({
+    baseUrl: "https://memory.test",
+    apiKey: "spm_live_test",
+    fetchImpl: async () => {
+      calls += 1;
+      if (calls === 1) {
+        return { status: 429, ok: false, headers: { get: () => "0" }, json: async () => ({}) };
+      }
+      return {
+        status: 200,
+        ok: true,
+        json: async () => ({ gate_reason: "passed", evidence_count: 1, answer: "a" }),
+      };
+    },
+  });
+  const outcome = await client.recall({ query: "q", contextTokens: 10 });
+  assert.equal(calls, 2);
+  assert.equal(outcome.gateReason, "passed");
+});
+
+test("a second 429 is returned rather than retried forever", async () => {
+  let calls = 0;
+  const client = new HostedMemoryClient({
+    baseUrl: "https://memory.test",
+    apiKey: "spm_live_test",
+    fetchImpl: async () => {
+      calls += 1;
+      return { status: 429, ok: false, headers: { get: () => "0" }, json: async () => ({}) };
+    },
+  });
+  await assert.rejects(() => client.recall({ query: "q", contextTokens: 10 }), /HTTP 429/);
+  assert.equal(calls, 2);
+});

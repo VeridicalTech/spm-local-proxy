@@ -35,18 +35,27 @@ export class HostedMemoryClient {
   }
 
   async request(path, body) {
-    const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
-      method: "POST",
-      redirect: "error",
-      signal: AbortSignal.timeout(this.timeoutMs),
-      headers: {
-        authorization: `Bearer ${this.apiKey}`,
-        "content-type": "application/json",
-        accept: "application/json",
-      },
-      body: JSON.stringify(body),
-    });
-    return response;
+    // One retry on 429. A turn costs a recall plus an ingest or two, so a
+    // low-rate plan hits its own ceiling during ordinary use and the turn
+    // would otherwise lose memory entirely. The retry honours Retry-After,
+    // capped so a hint of a minute does not stall the turn.
+    for (let attempt = 0; ; attempt += 1) {
+      const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+        method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(this.timeoutMs),
+        headers: {
+          authorization: `Bearer ${this.apiKey}`,
+          "content-type": "application/json",
+          accept: "application/json",
+        },
+        body: JSON.stringify(body),
+      });
+      if (response.status !== 429 || attempt >= 1) return response;
+      const hinted = Number(response.headers?.get?.("retry-after"));
+      const waitMs = Math.min(Number.isFinite(hinted) && hinted > 0 ? hinted * 1000 : 750, 2_500);
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
   }
 
   async recall({ query, contextTokens }) {

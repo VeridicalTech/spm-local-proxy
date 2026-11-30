@@ -124,7 +124,7 @@ test("Chat compression preserves the harness-selected model and unknown fields",
   const oldAnswer = "old answer ".repeat(50);
   const oldSource = memorySourceId(
     "local:chat",
-    "input",
+    "user",
     JSON.stringify({ roles: ["user", "assistant"], text: `${oldQuestion}\n${oldAnswer}` }),
   );
   const proxy = await running(t, {
@@ -167,7 +167,7 @@ test("chunk evidence can authorize removal of a source longer than 12k code poin
   const oldAnswer = "long source answer";
   const oldSource = memorySourceId(
     "local:chat",
-    "input",
+    "user",
     JSON.stringify({ roles: ["user", "assistant"], text: `${oldQuestion}\n${oldAnswer}` }),
   );
   const proxy = await running(t, {
@@ -196,6 +196,38 @@ test("chunk evidence can authorize removal of a source longer than 12k code poin
   assert.ok(!proxy.providerRequest.calls[0].body.messages.some(
     (item) => item.content === oldQuestion,
   ));
+});
+
+test("a 0.1.4 capture still authorizes removal after the kind change", async (t) => {
+  const oldQuestion = "previous question ".repeat(50);
+  const oldAnswer = "previous answer ".repeat(50);
+  const previousSource = memorySourceId(
+    "local:chat",
+    "input",
+    JSON.stringify({ roles: ["user", "assistant"], text: `${oldQuestion}\n${oldAnswer}` }),
+  );
+  const proxy = await running(t, {
+    memory: new Memory(previousSource),
+    config: config({ proxy: { inputBudgetTokens: 250 } }),
+  });
+  const body = {
+    model: "client-model",
+    messages: [
+      { role: "user", content: oldQuestion },
+      { role: "assistant", content: oldAnswer },
+      { role: "user", content: "middle question" },
+      { role: "assistant", content: "middle answer" },
+      { role: "user", content: "recent question" },
+      { role: "assistant", content: "recent answer" },
+      { role: "user", content: "latest question" },
+    ],
+  };
+  const response = await fetch(`${proxy.baseUrl}/v1/chat/completions`, {
+    method: "POST",
+    headers: { ...auth(), "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  assert.equal(response.headers.get("x-spm-continuity-state"), "committed");
 });
 
 test("legacy 0.1.0 input identity can authorize the first upgraded request", async (t) => {
@@ -273,7 +305,7 @@ test("non-passed local recall cannot authorize compression", async (t) => {
   };
   const oldSource = memorySourceId(
     "local:chat",
-    "input",
+    "user",
     JSON.stringify({
       roles: ["user", "assistant"],
       text: `${body.messages[0].content}\n${body.messages[1].content}`,

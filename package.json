@@ -1,6 +1,6 @@
 {
   "name": "@spmos/local-proxy",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Loopback-only SPM memory and compression proxy with local provider credentials",
   "type": "module",
   "license": "MIT",
