@@ -53,11 +53,28 @@ export class HostedMemoryClient {
     const response = await this.request("/v2/recall", {
       query: query.slice(0, 2000),
       top_k: 6,
+      // A proxy recalls on every turn, so it asks for the bounded path: the
+      // account default can be `auto`, which may escalate to selector rounds
+      // and outrun this client's timeout on a large tenant.
+      depth: "fast",
       context_tokens: Math.max(1, Math.min(contextTokens, 1_000_000)),
       ...this.partitionFields(),
     });
     if (response.status === 424) {
-      return { text: "", status: "empty", gateReason: "upstream_dependency", evidenceRefs: [] };
+      // 424 carries two codes and they are not the same condition: an empty
+      // partition is the reader's to fix, extraction still running is a wait.
+      // Upstream trouble is 503, not 424.
+      let code = "";
+      try {
+        const detail = await response.json();
+        code = String(detail?.detail?.code || "");
+      } catch {
+        code = "";
+      }
+      const gateReason = code === "PARTITION_EMPTY"
+        ? "partition_empty"
+        : code === "NO_READY_EVIDENCE" ? "no_ready_evidence" : "not_ready";
+      return { text: "", status: "empty", gateReason, evidenceRefs: [] };
     }
     if (!response.ok) throw new Error(`SPM recall returned HTTP ${response.status}`);
     const payload = await response.json();

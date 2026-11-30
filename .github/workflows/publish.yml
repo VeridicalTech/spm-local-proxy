@@ -1,0 +1,46 @@
+name: publish
+
+# Releases are cut from GitHub, so the published tarball carries a
+# provenance attestation tying it to this commit. Publishing by hand needs
+# --provenance=false and leaves the registry entry unattested.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Pack and publish without touching the registry"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: The release tag must be the version being published
+        if: github.event_name == 'release'
+        run: |
+          version=$(node -p "require('./package.json').version")
+          tag="${{ github.event.release.tag_name }}"
+          if [ "v$version" != "$tag" ]; then
+            echo "tag $tag does not match package version $version" >&2
+            exit 1
+          fi
+
+      - run: npm ci --no-audit --no-fund
+      - run: npm test
+
+      - name: Publish
+        run: npm publish --provenance --access public ${{ inputs.dry_run && '--dry-run' || '' }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
