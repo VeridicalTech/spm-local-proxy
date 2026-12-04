@@ -22,6 +22,14 @@ model.** Downstream harnesses can call `GET /v1/models` through the proxy and
 send their selected `model` unchanged in Chat Completions, Responses, or
 Anthropic Messages requests.
 
+## What this package is not
+
+This proxy keeps the provider credential local. It is not the memory API: the
+owner-control surfaces (source edits, feedback, lessons, sessions, skills,
+teams, artifacts, delegated keys) live in the hosted memory plane and are
+reached directly over `/v2` or MCP. See the [memory lifecycle](https://docs.spmos.ai/memory-lifecycle),
+[teams](https://docs.spmos.ai/teams) and [MCP server](https://docs.spmos.ai/mcp) guides.
+
 ## Install
 
 ```bash
