@@ -132,6 +132,9 @@ export class HostedMemoryClient {
         source_id: id,
         source_kind: sourceKind,
         role_spans: chunkSpans,
+        // Declare the channel: the public route labels an undeclared caller
+        // "ingest", which would hide that this text came off a model proxy.
+        origin: "proxy",
         ...this.partitionFields(),
       });
       if (!response.ok) throw new Error(`SPM ingest returned HTTP ${response.status}`);

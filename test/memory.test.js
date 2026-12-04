@@ -87,3 +87,10 @@ test("a second 429 is returned rather than retried forever", async () => {
   await assert.rejects(() => client.recall({ query: "q", contextTokens: 10 }), /HTTP 429/);
   assert.equal(calls, 2);
 });
+
+test("ingest declares the proxy channel on every chunk", async () => {
+  const { client, calls } = clientFor(200, { status: "accepted" });
+  await client.ingest({ text: "hello world", sourceId: "turn-1" });
+  assert.ok(calls.length > 0);
+  for (const call of calls) assert.equal(call.body.origin, "proxy");
+});
