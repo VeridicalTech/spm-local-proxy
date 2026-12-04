@@ -5,3 +5,4 @@ node_modules/
 .cxd-work/
 .gstack/
 .codegraph/
+.worktrees/
