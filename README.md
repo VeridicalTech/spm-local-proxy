@@ -100,6 +100,7 @@ service and remove the provider/SPM keys from the downstream harness process.
 - Provider JSON response bytes and SSE chunks are relayed without reserialization.
 - `previous_response_id` requests bypass recall mutation and compression.
 - If hosted recall fails, the complete original request is forwarded unchanged.
+- A hosted `429` is retried once after `Retry-After`; a second one surfaces. Hosted `/v2` admits 120 requests a minute per client IP, and revoking the SPM key stops memory calls at once.
 
 SPM still receives recall queries and memory content. This package keeps the
 provider credential local; it is not an offline or zero-disclosure memory mode.
